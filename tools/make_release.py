@@ -219,7 +219,19 @@ def _existing_version(manifest_path: Path) -> str | None:
         return None
 
 
+def _ensure_utf8_stdio() -> None:
+    """避免 Windows 非 UTF-8 控制台/CI 打印中文时 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list | None = None) -> int:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="打包更新 zip 并生成（可签名）latest.json")
     ap.add_argument("--app", required=True, help="应用名（用于 zip 文件名，字母数字与 ._-）")
     ap.add_argument("--version", required=True, help="新版本号，如 1.2.0 或 1.2.0-beta.1")
