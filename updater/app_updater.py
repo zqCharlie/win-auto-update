@@ -298,7 +298,7 @@ if errorlevel 8 goto backup_failed
 rem ---- 3) copy staging over app dir (retry up to 10 rounds) ----
 set "N=0"
 :copy
-robocopy "%STAGING%" "%APPDIR%" /E /PURGE /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
+robocopy "%STAGING%" "%APPDIR%" /E /PURGE /IS /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
 set "RC=%ERRORLEVEL%"
 if %RC% LSS 8 if exist "%APPDIR%\%EXENAME%" goto ok
 set /a N+=1
