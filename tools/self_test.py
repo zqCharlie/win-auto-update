@@ -29,7 +29,19 @@ import keygen  # noqa: E402
 import make_release  # noqa: E402
 
 
+def _ensure_utf8_stdio() -> None:
+    """避免 Windows 非 UTF-8 控制台/CI 打印中文时 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    _ensure_utf8_stdio()
     with tempfile.TemporaryDirectory(prefix="autoupdate-selftest-") as td:
         tmp = Path(td)
         os.environ["LOCALAPPDATA"] = str(tmp / "localappdata")
