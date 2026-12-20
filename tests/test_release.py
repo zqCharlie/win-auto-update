@@ -1,0 +1,173 @@
+# -*- coding: utf-8 -*-
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[1]
+for p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import app_updater as au  # noqa: E402
+import keygen  # noqa: E402
+import make_release  # noqa: E402
+
+
+class MakeReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="release-test-")
+        self.tmp = Path(self._tmp.name)
+        self.dist = self.tmp / "dist"
+        self.dist.mkdir()
+        (self.dist / "MyApp.exe").write_bytes(b"MZ" + b"\x00" * 100)
+        (self.dist / "data.bin").write_bytes(b"payload")
+        self.out = self.tmp / "release"
+        self.keyfile = self.tmp / "keys" / "update_private.key"
+        with contextlib.redirect_stdout(io.StringIO()):
+            keygen.main(["--out", str(self.keyfile)])
+        self.seed = bytes.fromhex(self.keyfile.read_text("utf-8").strip())
+        self.pub = au.ed25519_publickey(self.seed)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_release(self, *extra, expect_fail=False):
+        argv = [
+            "--app", "MyApp",
+            "--version", "1.2.0",
+            "--src", str(self.dist),
+            "--out", str(self.out),
+            *extra,
+        ]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = make_release.main(argv)
+        except SystemExit as exc:
+            if not expect_fail:
+                raise
+            return None, str(exc), buf.getvalue()
+        if expect_fail:
+            self.fail(f"预期失败但成功: {buf.getvalue()}")
+        return rc, "", buf.getvalue()
+
+    def test_signed_release_and_client_verify(self):
+        rc, _, out = self.run_release("--sign-key", str(self.keyfile))
+        self.assertEqual(rc, 0)
+        manifest = json.loads((self.out / "latest.json").read_text("utf-8"))
+        self.assertEqual(manifest["version"], "1.2.0")
+        self.assertEqual(manifest["key_id"], au.public_key_id(self.pub))
+        self.assertTrue(au.ed25519_verify(
+            self.pub, au.canonical_manifest_bytes(manifest), bytes.fromhex(manifest["signature"])
+        ))
+        zip_path = self.out / manifest["url"]
+        self.assertTrue(zip_path.is_file())
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertIn("MyApp.exe", zf.namelist())
+        self.assertIn("signed: key_id=", out)
+
+    def test_unsigned_release_warns(self):
+        rc, _, out = self.run_release()
+        self.assertEqual(rc, 0)
+        manifest = json.loads((self.out / "latest.json").read_text("utf-8"))
+        self.assertNotIn("signature", manifest)
+        self.assertIn("未签名 manifest", out)
+
+    def test_invalid_version_rejected(self):
+        for bad in ["v", "", "1.2", "..", "1.2.3/../../x", "1.2.3\\x"]:
+            with self.subTest(version=bad):
+                with self.assertRaises(SystemExit):
+                    make_release.main([
+                        "--app", "MyApp", "--version", bad, "--src", str(self.dist), "--out", str(self.out)
+                    ])
+
+    def test_optional_v_prefix_normalized(self):
+        rc, _, _ = self.run_release("--version", "v1.3.0")
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.out / "MyApp-1.3.0-win64.zip").is_file())
+        self.assertEqual(json.loads((self.out / "latest.json").read_text("utf-8"))["version"], "1.3.0")
+
+    def test_invalid_app_and_manifest_name_rejected(self):
+        for argv in (
+            ["--app", "My App", "--version", "1.2.0", "--src", str(self.dist)],
+            ["--app", "../x", "--version", "1.2.0", "--src", str(self.dist)],
+            ["--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist), "--manifest-name", "../x.json"],
+            ["--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist), "--min-version", "bad"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit):
+                    make_release.main(argv + ["--out", str(self.out)])
+
+    def test_non_exe_src_rejected(self):
+        txt = self.tmp / "notes.txt"
+        txt.write_text("x", "utf-8")
+        with self.assertRaises(SystemExit):
+            make_release.main(["--app", "MyApp", "--version", "1.2.0", "--src", str(txt), "--out", str(self.out)])
+        empty = self.tmp / "emptydir"
+        empty.mkdir()
+        with self.assertRaises(SystemExit):
+            make_release.main(["--app", "MyApp", "--version", "1.2.0", "--src", str(empty), "--out", str(self.out)])
+
+    def test_exe_mismatch_rejected(self):
+        with self.assertRaises(SystemExit):
+            make_release.main([
+                "--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist),
+                "--exe", "Other.exe", "--out", str(self.out),
+            ])
+
+    def test_output_cleanup_and_downgrade_guard(self):
+        self.run_release()
+        old_dummy = self.out / "MyApp-0.9.0-win64.zip"
+        old_dummy.write_bytes(b"old")
+        # 1.1.0 < 1.2.0：拒绝回退
+        _, msg, _ = self.run_release("--version", "1.1.0", expect_fail=True)
+        self.assertIn("拒绝版本回退", msg)
+        # --force 允许，并清理旧 zip
+        rc, _, _ = self.run_release("--version", "1.1.0", "--force")
+        self.assertEqual(rc, 0)
+        zips = sorted(p.name for p in self.out.glob("MyApp-*.zip"))
+        self.assertEqual(zips, ["MyApp-1.1.0-win64.zip"])
+        self.assertFalse(old_dummy.exists())
+
+    def test_exclusions_and_warning(self):
+        (self.dist / "MyApp.pdb").write_bytes(b"pdb")
+        (self.dist / "__pycache__").mkdir()
+        (self.dist / "__pycache__" / "x.pyc").write_bytes(b"x")
+        (self.dist / "config.json").write_text("{}", "utf-8")
+        (self.dist / "custom.tmpdata").write_bytes(b"x")
+        rc, _, out = self.run_release("--exclude", "*.tmpdata")
+        self.assertEqual(rc, 0)
+        with zipfile.ZipFile(self.out / "MyApp-1.2.0-win64.zip") as zf:
+            names = sorted(zf.namelist())
+        self.assertEqual(names, ["MyApp.exe", "config.json", "data.bin"])
+        self.assertIn("疑似配置/数据文件", out)
+
+    def test_url_base_validation_and_gitee_limit(self):
+        for bad in ["ftp://example.com/x", "https://example.com/x?y=1", "not a url"]:
+            _, msg, _ = self.run_release("--url-base", bad, expect_fail=True)
+            self.assertIn("--url-base", msg)
+        rc, _, _ = self.run_release("--url-base", "https://example.com/releases/download/v1.2.0")
+        self.assertEqual(rc, 0)
+        m = json.loads((self.out / "latest.json").read_text("utf-8"))
+        self.assertEqual(m["url"], "https://example.com/releases/download/v1.2.0/MyApp-1.2.0-win64.zip")
+
+        old_limit = make_release.GITEE_MAX_FILE_BYTES
+        make_release.GITEE_MAX_FILE_BYTES = 10
+        try:
+            _, msg, _ = self.run_release(
+                "--out", str(self.tmp / "release_gitee"),
+                "--url-base", "https://gitee.com/u/r/releases/download/v1.2.0",
+                expect_fail=True,
+            )
+            self.assertIn("100MB", msg)
+        finally:
+            make_release.GITEE_MAX_FILE_BYTES = old_limit
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,438 @@
+# -*- coding: utf-8 -*-
+import hashlib
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[1]
+for p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import app_updater as au  # noqa: E402
+from app_updater import AutoUpdater, UpdateCancelled, UpdateError  # noqa: E402
+
+SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+PUB = au.ed25519_publickey(SEED)
+KID = au.public_key_id(PUB)
+OTHER_SEED = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+
+
+def sign(manifest: dict, seed: bytes = SEED) -> dict:
+    m = dict(manifest)
+    m["key_id"] = au.public_key_id(au.ed25519_publickey(seed))
+    m["signature"] = au.ed25519_sign(seed, au.canonical_manifest_bytes(m)).hex()
+    return m
+
+
+def make_zip(path: Path, files: dict | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    files = files or {"MyApp.exe": b"MZ dummy exe " + b"x" * 64}
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return path
+
+
+class UpdaterTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="updater-test-")
+        self.tmp = Path(self._tmp.name)
+        self._old_local = os.environ.get("LOCALAPPDATA")
+        os.environ["LOCALAPPDATA"] = str(self.tmp / "localappdata")
+        self.src = self.tmp / "src"
+        self.src.mkdir()
+        self.logs: list[str] = []
+
+    def tearDown(self):
+        if self._old_local is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = self._old_local
+        # 释放测试中可能持有的实例锁
+        for lock in list(au._held_locks):
+            lock.release()
+        au._held_locks.clear()
+        self._tmp.cleanup()
+
+    def build_release(self, version="1.2.0", signed=True, **overrides):
+        zip_name = f"MyApp-{version}-win64.zip"
+        zip_path = make_zip(self.src / zip_name)
+        data = zip_path.read_bytes()
+        manifest = {
+            "version": version,
+            "url": zip_name,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+            "exe": "MyApp.exe",
+            "notes": "test",
+            "mandatory": False,
+        }
+        manifest.update(overrides)
+        if signed:
+            manifest = sign(manifest)
+        return manifest, zip_path
+
+    def write_manifest(self, manifest, name="latest.json"):
+        p = self.src / name
+        p.write_text(json.dumps(manifest, ensure_ascii=False), "utf-8")
+        return p
+
+    def make_updater(self, manifest_path=None, **kw):
+        kw.setdefault("allow_local_sources", True)
+        kw.setdefault("trusted_keys", {KID: PUB.hex()})
+        kw.setdefault("log", self.logs.append)
+        urls = [str(manifest_path or (self.src / "latest.json"))]
+        return AutoUpdater("MyApp", "1.0.0", exe_name="MyApp.exe", manifest_urls=urls, **kw)
+
+
+class ManifestAndSignatureTests(UpdaterTestBase):
+    def test_signed_manifest_ok_and_state_clean(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        m = u.check(force=True)
+        self.assertIsNotNone(m)
+        self.assertEqual(m["version"], "1.2.0")
+        state = json.loads(u.state_file.read_text("utf-8"))
+        self.assertEqual(state["preferred_index"], 0)
+        self.assertNotIn("preferred_source", state)
+        self.assertNotIn("http", u.state_file.read_text("utf-8"))
+
+    def test_unsigned_rejected_by_default(self):
+        self.write_manifest(self.build_release(signed=False)[0])
+        u = self.make_updater()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("未签名" in s for s in self.logs), self.logs)
+
+    def test_unsigned_allowed_only_explicitly(self):
+        self.write_manifest(self.build_release(signed=False)[0])
+        u = self.make_updater(trusted_keys=None, allow_unsigned=True)
+        self.assertIsNotNone(u.check(force=True))
+
+    def test_constructor_requires_trust_anchor(self):
+        with self.assertRaises(ValueError):
+            AutoUpdater("MyApp", "1.0.0", manifest_urls=[str(self.src / "latest.json")], allow_local_sources=True)
+
+    def test_tampered_manifest_rejected(self):
+        m, _ = self.build_release()
+        m["notes"] = "tampered"
+        self.write_manifest(m)
+        u = self.make_updater()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("签名校验失败" in s for s in self.logs), self.logs)
+
+    def test_unknown_key_id_rejected(self):
+        m = sign(self.build_release(signed=False)[0], OTHER_SEED)
+        self.write_manifest(m)
+        u = self.make_updater()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("未知的签名 key_id" in s for s in self.logs), self.logs)
+
+    def test_invalid_fields_rejected(self):
+        cases = [
+            {"sha256": ""},
+            {"sha256": "abc"},
+            {"sha256": "g" * 64},
+            {"version": "..\\..\\evil"},
+            {"version": "1.2"},
+            {"size": -1},
+            {"min_version": "../1.0"},
+            {"exe": "..\\evil.exe"},
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                m = self.build_release(signed=False)[0]
+                m.update(overrides)
+                self.write_manifest(sign(m))
+                self.logs.clear()
+                u = self.make_updater()
+                self.assertIsNone(u.check(force=True))
+                self.assertTrue(self.logs)
+
+    def test_manifest_size_limit(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater(max_manifest_size=50)
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("超过大小上限" in s for s in self.logs), self.logs)
+
+    def test_clock_rollback_not_stuck(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.state_file.write_text(json.dumps({"last_check": time.time() + 100000}), "utf-8")
+        self.assertIsNotNone(u.check())
+        # 正常节流仍然生效
+        self.assertIsNone(u.check())
+        self.assertIsNotNone(u.check(force=True))
+
+    def test_redact(self):
+        self.assertEqual(
+            au._redact("https://user:pass@example.com/a/b?token=secret&x=1#frag"),
+            "https://example.com/a/b",
+        )
+        self.assertEqual(au._redact("https://example.com/a/b?X-Amz-Signature=abc"), "https://example.com/a/b")
+
+
+class UrlPolicyTests(UpdaterTestBase):
+    def test_remote_rejects_local_and_http(self):
+        u = self.make_updater(manifest_path=self.src / "latest.json", allow_local_sources=False)
+        u._manifest_base = "https://example.com/update/latest.json"
+        with self.assertRaises(UpdateError):
+            u._resolve("file:///etc/passwd")
+        with self.assertRaises(UpdateError):
+            u._resolve("\\\\evil\\share\\x.zip")
+        with self.assertRaises(UpdateError):
+            u._resolve("http://example.com/x.zip")
+        with self.assertRaises(UpdateError):
+            u._resolve("C:\\Windows\\x.zip")
+        self.assertEqual(u._resolve("MyApp.zip"), "https://example.com/update/MyApp.zip")
+        self.assertEqual(u._resolve("https://cdn.example.com/a.zip"), "https://cdn.example.com/a.zip")
+
+    def test_https_manifest_cannot_downgrade_to_http_even_if_insecure_allowed(self):
+        u = self.make_updater(allow_insecure_http=True)
+        u._manifest_base = "https://example.com/update/latest.json"
+        with self.assertRaises(UpdateError):
+            u._resolve("http://example.com/x.zip")
+
+    def test_insecure_http_requires_flag(self):
+        u = self.make_updater()
+        u._manifest_base = "http://127.0.0.1:8000/latest.json"
+        with self.assertRaises(UpdateError):
+            u._resolve("x.zip")
+
+    def test_local_relative_escape_rejected(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        with self.assertRaises(UpdateError):
+            u._resolve("../../evil.zip")
+
+    def test_local_source_requires_flag(self):
+        u = self.make_updater(allow_local_sources=False)
+        with self.assertRaises(UpdateError):
+            u._validate_url_policy(str(self.src / "latest.json"))
+
+
+class DownloadExtractTests(UpdaterTestBase):
+    def setUp(self):
+        super().setUp()
+        self.manifest, self.zip_path = self.build_release()
+        self.write_manifest(self.manifest)
+        self.u = self.make_updater()
+
+    def test_sha_required_even_if_bypass_validation(self):
+        self.u._manifest = {"version": "1.2.0", "url": "MyApp-1.2.0-win64.zip"}
+        with self.assertRaises(UpdateError) as cm:
+            self.u.download()
+        self.assertIn("sha256", str(cm.exception))
+
+    def test_sha_mismatch_and_no_part_left(self):
+        m = dict(self.manifest)
+        m["sha256"] = "0" * 64
+        self.u._manifest = m
+        with self.assertRaises(UpdateError) as cm:
+            self.u.download()
+        self.assertIn("SHA256 校验失败", str(cm.exception))
+        dl = self.u.work_dir / "download"
+        self.assertEqual([p for p in dl.iterdir() if p.is_file()], [])
+
+    def test_size_mismatch_rejected(self):
+        m = dict(self.manifest)
+        m["size"] = 1
+        self.u._manifest = m
+        with self.assertRaises(UpdateError) as cm:
+            self.u.download()
+        self.assertIn("大小", str(cm.exception))
+
+    def test_progress_cancel_cleans_part(self):
+        self.u._manifest = self.manifest
+        with self.assertRaises(UpdateCancelled):
+            self.u.download(progress=lambda done, total: False)
+        dl = self.u.work_dir / "download"
+        self.assertEqual([p for p in dl.iterdir() if p.is_file()], [])
+        self.assertIsNone(self.u._zip_path)
+
+    def test_download_and_extract_ok(self):
+        self.assertIsNotNone(self.u.check(force=True))
+        zp = self.u.download(progress=lambda d, t: True)
+        self.assertTrue(zp.is_file())
+        staging = self.u.extract()
+        self.assertTrue((staging / "MyApp.exe").is_file())
+
+    def test_extract_traversal_rejected(self):
+        bad = make_zip(self.tmp / "bad.zip", {"../evil.txt": b"x", "MyApp.exe": b"MZ"})
+        self.u._zip_path = bad
+        with self.assertRaises(UpdateError) as cm:
+            self.u.extract()
+        self.assertIn("非法路径", str(cm.exception))
+        self.assertFalse((self.tmp / "evil.txt").exists())
+
+    def test_extract_symlink_rejected(self):
+        p = self.tmp / "sym.zip"
+        with zipfile.ZipFile(p, "w") as zf:
+            info = zipfile.ZipInfo("link")
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, "MyApp.exe")
+            zf.writestr("MyApp.exe", b"MZ")
+        self.u._zip_path = p
+        with self.assertRaises(UpdateError) as cm:
+            self.u.extract()
+        self.assertIn("符号链接", str(cm.exception))
+
+    def test_extract_encrypted_flag_rejected(self):
+        p = make_zip(self.tmp / "enc.zip")
+        raw = bytearray(p.read_bytes())
+        idx = 0
+        while True:
+            idx = raw.find(b"PK\x01\x02", idx)
+            if idx < 0:
+                break
+            raw[idx + 8] |= 1
+            idx += 4
+        p.write_bytes(bytes(raw))
+        self.u._zip_path = p
+        with self.assertRaises(UpdateError) as cm:
+            self.u.extract()
+        self.assertIn("加密条目", str(cm.exception))
+
+    def test_extract_too_many_entries(self):
+        p = make_zip(self.tmp / "many.zip", {f"f{i}.txt": b"x" for i in range(5)})
+        self.u._zip_path = p
+        self.u.max_extract_entries = 3
+        with self.assertRaises(UpdateError) as cm:
+            self.u.extract()
+        self.assertIn("条目数超过上限", str(cm.exception))
+
+    def test_extract_too_large(self):
+        p = make_zip(self.tmp / "big.zip", {"MyApp.exe": b"x" * 1000})
+        self.u._zip_path = p
+        self.u.max_extract_size = 100
+        with self.assertRaises(UpdateError) as cm:
+            self.u.extract()
+        self.assertIn("总大小超过上限", str(cm.exception))
+
+    def test_extract_missing_exe_and_verifier_hook(self):
+        p = make_zip(self.tmp / "noexe.zip", {"other.exe": b"MZ"})
+        self.u._zip_path = p
+        with self.assertRaises(UpdateError) as cm:
+            self.u.extract()
+        self.assertIn("缺少 MyApp.exe", str(cm.exception))
+
+        p2 = make_zip(self.tmp / "ok.zip")
+        self.u._zip_path = p2
+        self.u.exe_verifier = lambda exe: (_ for _ in ()).throw(ValueError("bad signer"))
+        with self.assertRaises(UpdateError) as cm:
+            self.u.extract()
+        self.assertIn("exe 校验失败", str(cm.exception))
+
+
+class LockAndCleanupTests(UpdaterTestBase):
+    def test_instance_lock_exclusive(self):
+        p = self.tmp / "locks" / "instance.lock"
+        l1 = au._InstanceLock(p).acquire()
+        try:
+            with self.assertRaises(UpdateError):
+                au._InstanceLock(p).acquire()
+        finally:
+            l1.release()
+        l2 = au._InstanceLock(p).acquire()
+        l2.release()
+
+    def test_cleanup_removes_stale_bat_only(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        old = u.work_dir / "apply_update_old.bat"
+        new = u.work_dir / "apply_update_new.bat"
+        old.write_text("x")
+        new.write_text("x")
+        old_time = time.time() - 48 * 3600
+        os.utime(old, (old_time, old_time))
+        u.cleanup()
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_consume_update_result_ok_and_failed(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.backup_dir.mkdir(parents=True, exist_ok=True)
+        (u.backup_dir / "old.exe").write_bytes(b"old")
+        u.result_file.write_text("status=ok\nfrom=1.0.0\nto=1.2.0\n", "utf-8")
+        res = u.consume_update_result()
+        self.assertTrue(res and res["ok"])
+        self.assertFalse(u.backup_dir.exists())
+        self.assertFalse(u.result_file.exists())
+
+        u.backup_dir.mkdir(parents=True, exist_ok=True)
+        (u.backup_dir / "old.exe").write_bytes(b"old")
+        u.result_file.write_text("status=rolled_back\nfrom=1.0.0\nto=1.2.0\nrc=8\nrollback_rc=1\n", "utf-8")
+        res = u.consume_update_result()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "rolled_back")
+        self.assertTrue((u.backup_dir / "old.exe").exists())
+        self.assertFalse(u.result_file.exists())
+        self.assertIsNone(u.consume_update_result())
+
+    def test_bat_template_transactional(self):
+        text = au.render_apply_bat(
+            r"C:\Apps\MyApp 100%",
+            r"C:\Temp\stage",
+            1234,
+            "MyApp.exe",
+            True,
+            backup=r"C:\Temp\backup",
+            work_dir=r"C:\Temp\work",
+            from_version="1.0.0",
+            to_version="1.2.0",
+        )
+        self.assertIn("\r\n", text)
+        self.assertIn(r'robocopy "%APPDIR%" "%BACKUP%"', text)
+        self.assertIn(":backup_failed", text)
+        self.assertIn(":rollback", text)
+        self.assertIn("status=rolled_back", text)
+        self.assertIn("status=rollback_failed", text)
+        self.assertIn('if %RC% LSS 8 if exist "%APPDIR%\\%EXENAME%" goto ok', text)
+        # 回滚分支不得启动新版
+        start = text.index(":rollback")
+        end = text.index(":end", start)
+        self.assertNotIn('start ""', text[start:end])
+        # 成功分支才写 status=ok 并启动
+        ok_block = text[text.index(":ok"):text.index(":backup_failed")]
+        self.assertIn("status=ok", ok_block)
+        self.assertIn("start ", ok_block)
+        # % 转义
+        self.assertIn("100%%", text)
+        # 失败结果文件与日志保留，不会只在失败时删脚本前静默
+        self.assertIn('set "RESULT=', text)
+        self.assertIn('set "LOG=', text)
+
+
+class ConcurrentProbeTests(UpdaterTestBase):
+    def test_slow_source_does_not_block_total_budget(self):
+        self.write_manifest(self.build_release()[0])
+        fifo = self.tmp / "blocking.json"
+        os.mkfifo(str(fifo))
+        u = self.make_updater(manifest_path=self.src / "latest.json", check_budget=0.4, source_timeout=5)
+        u.manifest_urls = [str(fifo), str(self.src / "latest.json")]
+        t0 = time.time()
+        m = u.check(force=True)
+        elapsed = time.time() - t0
+        self.assertIsNotNone(m)
+        self.assertLess(elapsed, 3.0)
+        # 释放阻塞的探测线程，避免测试进程退出时被非守护线程挂住
+        try:
+            with open(fifo, "wb") as f:
+                f.write(b"{}")
+        except OSError:
+            pass
+        time.sleep(0.2)
+
+
+if __name__ == "__main__":
+    unittest.main()
