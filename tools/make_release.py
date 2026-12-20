@@ -3,17 +3,19 @@
 
 用法（在 Windows / CI 上执行）：
   # onefile：--src 是单个 exe
-  python tools/make_release.py --app MyApp --version 1.2.1 --src dist/MyApp.exe --notes "修复若干问题" \
+  python tools/make_release.py --app MyApp --version 1.3.0 --src dist/MyApp.exe --notes "修复若干问题" \
       --sign-key keys/update_private.key
 
   # onedir：--src 是产物目录（目录里要有 exe）
-  python tools/make_release.py --app MyApp --version 1.2.1 --src dist/MyApp --exe MyApp.exe \
+  python tools/make_release.py --app MyApp --version 1.3.0 --src dist/MyApp --exe MyApp.exe \
       --notes "修复若干问题" --sign-key keys/update_private.key
 
+  # 推荐：配置化复用（app / exe / platform / dist / out / sign_key 从 autoupdate.json 读取）
+  python tools/make_release.py --config autoupdate.json --version 1.3.0
+
   # Gitee 版 manifest：绝对 url，提交到 Gitee 仓库的 update/latest.json
-  python tools/make_release.py --app MyApp --version 1.2.1 --src dist/MyApp \
-      --out release_gitee --url-base https://gitee.com/<owner>/<repo>/releases/download/v1.2.1 \
-      --sign-key keys/update_private.key
+  python tools/make_release.py --config autoupdate.json --version 1.3.0 \
+      --out release/gitee --url-base https://gitee.com/<owner>/<repo>/releases/download/v1.3.0
 
 安全说明：
   - --sign-key 指向 Ed25519 私钥种子（64 位十六进制，可由 tools/keygen.py 生成）；
@@ -81,6 +83,27 @@ def _normalize_version(value: str, label: str = "--version") -> str:
     if not text or not VERSION_RE.match(text):
         raise SystemExit(f"非法的 {label}: {value!r}（需要形如 1.2.0 或 1.2.0-beta.1）")
     return text
+
+
+def load_project_config(path: str | Path) -> tuple[dict, Path]:
+    """读取 autoupdate.json；返回 (配置, 配置所在目录)。"""
+    p = Path(path)
+    if not p.is_file():
+        raise SystemExit(f"找不到配置文件: {p}")
+    try:
+        data = json.loads(p.read_text("utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"配置文件不是合法 JSON: {p} ({exc})") from exc
+    if not isinstance(data, dict):
+        raise SystemExit(f"配置文件顶层必须是 JSON 对象: {p}")
+    return data, p.resolve().parent
+
+
+def _config_path(base: Path | None, value):
+    if not value:
+        return None
+    p = Path(str(value)).expanduser()
+    return p if p.is_absolute() or base is None else (base / p).resolve()
 
 
 def _validate_name(value: str, regex: re.Pattern, label: str) -> str:
@@ -267,22 +290,54 @@ def _ensure_utf8_stdio() -> None:
 def main(argv: list | None = None) -> int:
     _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="打包更新 zip 并生成（可签名）latest.json")
-    ap.add_argument("--app", required=True, help="应用名（用于 zip 文件名，字母数字与 ._-）")
-    ap.add_argument("--version", required=True, help="新版本号，如 1.2.0 或 1.2.0-beta.1")
-    ap.add_argument("--src", required=True, type=Path, help="PyInstaller 产物：单个 exe 或 onedir 目录")
-    ap.add_argument("--exe", default=None, help="安装目录内的 exe 文件名；自动推断失败时指定")
-    ap.add_argument("--out", default="release", type=Path, help="输出目录（默认 release）")
-    ap.add_argument("--platform", default="win64", help="写进 zip 文件名的平台标识（默认 win64）")
-    ap.add_argument("--notes", default="", help="更新说明（展示给用户，可含换行）")
+    ap.add_argument("--config", default=None, help="autoupdate.json 路径（默认自动探测当前目录）")
+    ap.add_argument("--app", default=None, help="应用名（可来自配置）")
+    ap.add_argument("--version", default=None, help="新版本号（可来自配置 app.version）")
+    ap.add_argument("--src", default=None, type=Path, help="PyInstaller 产物：单个 exe 或 onedir 目录")
+    ap.add_argument("--exe", default=None, help="安装目录内的 exe 文件名（可来自配置）")
+    ap.add_argument("--out", default=None, type=Path, help="输出目录（可来自配置 paths.out，默认 release）")
+    ap.add_argument("--platform", default=None, help="zip 文件名平台标识（可来自配置，默认 win64）")
+    ap.add_argument("--notes", default=None, help="更新说明（展示给用户，可含换行）")
     ap.add_argument("--mandatory", action="store_true", help="标记为强制更新")
     ap.add_argument("--min-version", default=None, help="低于该版本的客户端一律强制更新，如 1.5.0")
     ap.add_argument("--url-base", default=None, help="zip 下载目录前缀；给出后 manifest.url 为绝对地址")
-    ap.add_argument("--manifest-name", default="latest.json", help="manifest 文件名（默认 latest.json）")
-    ap.add_argument("--sign-key", default=None, help="Ed25519 私钥种子文件（64 位十六进制）")
+    ap.add_argument("--manifest-name", default=None, help="manifest 文件名（可来自配置，默认 latest.json）")
+    ap.add_argument("--sign-key", default=None, help="Ed25519 私钥种子文件（可来自配置）")
     ap.add_argument("--key-id", default=None, help="显式指定 key_id（默认取公钥指纹）")
     ap.add_argument("--exclude", action="append", default=[], help="额外排除的 glob 模式（可多次指定）")
-    ap.add_argument("--force", action="store_true", help="允许覆盖同版本或更低版本的旧 manifest")
+    ap.add_argument("--force", action="store_true", help="允许覆盖同版本或更低版本旧 manifest")
     args = ap.parse_args(argv)
+
+    config_path = args.config
+    if config_path is None and Path("autoupdate.json").is_file():
+        config_path = "autoupdate.json"
+    cfg, cfg_base = load_project_config(config_path) if config_path else ({}, None)
+    cfg_app = cfg.get("app") if isinstance(cfg.get("app"), dict) else {}
+    cfg_paths = cfg.get("paths") if isinstance(cfg.get("paths"), dict) else {}
+    cfg_release = cfg.get("release") if isinstance(cfg.get("release"), dict) else {}
+
+    args.app = args.app or cfg_app.get("name")
+    args.version = args.version or cfg_app.get("version")
+    args.exe = args.exe or cfg_app.get("exe")
+    args.platform = args.platform or cfg_app.get("platform") or "win64"
+    args.manifest_name = args.manifest_name or cfg_paths.get("manifest_name") or "latest.json"
+    args.notes = args.notes if args.notes is not None else (cfg_release.get("notes") or "")
+    if args.src is None:
+        args.src = _config_path(cfg_base, cfg_paths.get("dist"))
+    elif cfg_base and not args.src.is_absolute():
+        args.src = (cfg_base / args.src).resolve()
+    if args.out is None:
+        args.out = _config_path(cfg_base, cfg_paths.get("out")) or Path("release")
+    elif not args.out.is_absolute() and cfg_base:
+        args.out = (cfg_base / args.out).resolve()
+    if args.sign_key is None:
+        key_cfg = _config_path(cfg_base, cfg_paths.get("sign_key"))
+        args.sign_key = str(key_cfg) if key_cfg and key_cfg.exists() else None
+        if key_cfg and not key_cfg.exists():
+            print(f"[warn] 配置中的 sign_key 不存在: {key_cfg}；将生成未签名 manifest")
+    for required, flag in ((args.app, "--app"), (args.version, "--version"), (args.src, "--src")):
+        if not required:
+            raise SystemExit(f"缺少 {flag}（可命令行传入，或写入 autoupdate.json）")
 
     args._version = _normalize_version(args.version)
     args._min_version = _normalize_version(args.min_version, "--min-version") if args.min_version else None
