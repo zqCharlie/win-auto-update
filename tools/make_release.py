@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """把 PyInstaller 的产物打成更新 zip，并生成 latest.json（配合 updater/app_updater.py 使用）。
 
 用法（在 Windows / CI 上执行）：
   # onefile：--src 是单个 exe
-  python tools/make_release.py --app MyApp --version 1.2.0 --src dist/MyApp.exe --notes "修复若干问题" \
+  python tools/make_release.py --app MyApp --version 1.2.1 --src dist/MyApp.exe --notes "修复若干问题" \
       --sign-key keys/update_private.key
 
   # onedir：--src 是产物目录（目录里要有 exe）
-  python tools/make_release.py --app MyApp --version 1.2.0 --src dist/MyApp --exe MyApp.exe \
+  python tools/make_release.py --app MyApp --version 1.2.1 --src dist/MyApp --exe MyApp.exe \
       --notes "修复若干问题" --sign-key keys/update_private.key
 
   # Gitee 版 manifest：绝对 url，提交到 Gitee 仓库的 update/latest.json
-  python tools/make_release.py --app MyApp --version 1.2.0 --src dist/MyApp \
-      --out release_gitee --url-base https://gitee.com/<owner>/<repo>/releases/download/v1.2.0 \
+  python tools/make_release.py --app MyApp --version 1.2.1 --src dist/MyApp \
+      --out release_gitee --url-base https://gitee.com/<owner>/<repo>/releases/download/v1.2.1 \
       --sign-key keys/update_private.key
 
 安全说明：
   - --sign-key 指向 Ed25519 私钥种子（64 位十六进制，可由 tools/keygen.py 生成）；
     签名覆盖除 signature/key_id/source 外的全部 manifest 字段。
   - 不传 --sign-key 会生成未签名 manifest（仅限本地测试，客户端默认拒绝）。
-  - 严格校验版本号 / app / exe；输出目录事务化（旧产物清理、版本回退保护）；成品 zip 回读校验。
+  - 严格校验版本号 / app / exe；输出目录安全顺序落盘（新 zip -> 原子替换 manifest -> 清理旧 zip）、
+    版本回退保护；成品 zip 回读校验；与客户端一致的 manifest/解压上限校验。
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
@@ -41,8 +42,12 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "updater") not in sys.path:
     sys.path.insert(0, str(_ROOT / "updater"))
-from app_updater import (  # noqa: E402
+from app_updater import (
+    _DEFAULT_MAX_EXTRACT_BYTES,
+    _DEFAULT_MAX_EXTRACT_ENTRIES,
+    _MAX_MANIFEST_BYTES,
     VERSION_RE,
+    _validate_zip_member_name,
     canonical_manifest_bytes,
     ed25519_publickey,
     ed25519_sign,
@@ -51,6 +56,9 @@ from app_updater import (  # noqa: E402
 )
 
 GITEE_MAX_FILE_BYTES = 100 * 1024 * 1024  # Gitee 社区版单附件 100MB
+MAX_MANIFEST_BYTES = _MAX_MANIFEST_BYTES
+MAX_EXTRACT_BYTES = _DEFAULT_MAX_EXTRACT_BYTES
+MAX_EXTRACT_ENTRIES = _DEFAULT_MAX_EXTRACT_ENTRIES
 _APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PLATFORM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _EXE_RE = re.compile(r'^[^\\/:*?"<>|\x00-\x1f]+\.exe$', re.IGNORECASE)
@@ -97,6 +105,13 @@ def _should_exclude(rel: Path, patterns: list) -> bool:
     return False
 
 
+def _warn_sensitive_file(rel: Path, warned: set) -> None:
+    suffix = rel.suffix.lower()
+    if suffix in _WARN_SUFFIXES and suffix not in warned:
+        warned.add(suffix)
+        print(f"[warn] 更新包内包含疑似配置/数据文件: {rel.as_posix()}，请确认用户数据未放在安装目录")
+
+
 def make_zip(src: Path, dst: Path, patterns: list | None = None) -> list:
     """zip 内保持 exe 在根层级；返回写入的相对路径列表。"""
     patterns = patterns or []
@@ -105,18 +120,28 @@ def make_zip(src: Path, dst: Path, patterns: list | None = None) -> list:
     warned = set()
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         if src.is_file():
+            rel = Path(src.name)
+            if _should_exclude(rel, patterns):
+                raise SystemExit(f"--exclude 排除了唯一输入文件: {src.name}")
+            _warn_sensitive_file(rel, warned)
             zf.write(src, src.name)
             names.append(src.name)
         else:
-            for p in sorted(src.rglob("*")):
+            all_paths = sorted(src.rglob("*"))
+            for p in all_paths:
+                if p.is_symlink():
+                    raise SystemExit(f"源目录包含符号链接，拒绝打包: {p}")
+            src_root = src.resolve()
+            for p in all_paths:
                 if not p.is_file():
                     continue
                 rel = p.relative_to(src)
                 if _should_exclude(rel, patterns):
                     continue
-                if p.suffix.lower() in _WARN_SUFFIXES and p.suffix.lower() not in warned:
-                    warned.add(p.suffix.lower())
-                    print(f"[warn] 更新包内包含疑似配置/数据文件: {rel.as_posix()}，请确认用户数据未放在安装目录")
+                resolved = p.resolve()
+                if src_root != resolved and src_root not in resolved.parents:
+                    raise SystemExit(f"源文件越出了 --src 目录，拒绝打包: {p}")
+                _warn_sensitive_file(rel, warned)
                 zf.write(p, rel.as_posix())
                 names.append(rel.as_posix())
     return names
@@ -136,20 +161,29 @@ def verify_zip(zip_path: Path, exe_name: str, expected_names: list) -> None:
     try:
         with zipfile.ZipFile(zip_path) as zf:
             infos = zf.infolist()
-            names = [i.filename.replace("\\", "/") for i in infos]
-            if len(names) != len(set(names)):
-                raise SystemExit("成品 zip 校验失败：存在重复条目")
+            if len(infos) > MAX_EXTRACT_ENTRIES:
+                raise SystemExit(f"成品 zip 校验失败：条目数超过客户端上限（{MAX_EXTRACT_ENTRIES}）")
+            names = []
+            seen = set()
             total = 0
             for info in infos:
-                name = info.filename.replace("\\", "/")
-                if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in name.split("/"):
-                    raise SystemExit(f"成品 zip 校验失败：非法路径 {info.filename}")
+                try:
+                    name = _validate_zip_member_name(info.filename)
+                except Exception as exc:
+                    raise SystemExit(f"成品 zip 校验失败：{exc}") from exc
+                key = name.casefold()
+                if key in seen:
+                    raise SystemExit("成品 zip 校验失败：存在重复或规范化后冲突的条目")
+                seen.add(key)
+                names.append(name)
                 if info.flag_bits & 0x1:
                     raise SystemExit(f"成品 zip 校验失败：加密条目 {info.filename}")
                 mode = (info.external_attr >> 16) & 0xFFFF
                 if mode and stat.S_ISLNK(mode):
                     raise SystemExit(f"成品 zip 校验失败：符号链接 {info.filename}")
                 total += info.file_size
+            if total > MAX_EXTRACT_BYTES:
+                raise SystemExit(f"成品 zip 校验失败：解压后总大小超过客户端上限（{MAX_EXTRACT_BYTES} 字节）")
             if exe_name not in names:
                 raise SystemExit(f"成品 zip 校验失败：根层级缺少 {exe_name}")
             if sorted(names) != sorted(expected_names):
@@ -252,6 +286,10 @@ def main(argv: list | None = None) -> int:
 
     args._version = _normalize_version(args.version)
     args._min_version = _normalize_version(args.min_version, "--min-version") if args.min_version else None
+    if args._min_version and parse_version(args._min_version) > parse_version(args._version):
+        raise SystemExit(
+            f"--min-version ({args._min_version}) 不能高于 --version ({args._version})，否则语义矛盾"
+        )
     app_name = _validate_name(args.app, _APP_RE, "--app")
     platform = _validate_name(args.platform, _PLATFORM_RE, "--platform")
     manifest_name = _validate_name(args.manifest_name, re.compile(r"^[^\\/:*?\"<>|]+\.json$"), "--manifest-name")
@@ -302,17 +340,32 @@ def main(argv: list | None = None) -> int:
                 "请改用 OSS/GitHub 或从 Gitee 源移除"
             )
 
-        tmp_manifest = tmp_dir / manifest_name
-        tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+            raise SystemExit(
+                f"manifest 大小 {len(manifest_bytes)} 字节超过客户端上限 {MAX_MANIFEST_BYTES} 字节；请精简 --notes"
+            )
 
-        # 事务化落盘：先生成并校验完，再清理旧产物并移入
+        # 安全顺序落盘：新增/替换当前 zip（不先删旧 zip）-> 同目录原子替换 manifest -> 清理旧 zip
+        fd, tmp_manifest_name = tempfile.mkstemp(prefix=f".{manifest_name}.", suffix=".tmp", dir=str(out))
+        os.close(fd)
+        tmp_manifest = Path(tmp_manifest_name)
+        try:
+            tmp_manifest.write_bytes(manifest_bytes)
+            os.replace(tmp_zip, out / zip_name)
+            os.replace(tmp_manifest, manifest_path)
+        finally:
+            try:
+                tmp_manifest.unlink()
+            except OSError:
+                pass
         for old in out.glob(f"{app_name}-*-{platform}.zip"):
+            if old.name == zip_name:
+                continue
             try:
                 old.unlink()
             except OSError:
                 pass
-        shutil.move(str(tmp_zip), str(out / zip_name))
-        shutil.move(str(tmp_manifest), str(manifest_path))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

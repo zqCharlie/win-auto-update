@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """本地端到端自测（不需要真实 exe / 不需要外网 / 不需要安装）。
 
 流程：生成临时签名密钥 -> 造一个假 exe -> tools/make_release 打包并签名 ->
@@ -24,9 +23,9 @@ for p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import app_updater  # noqa: E402
-import keygen  # noqa: E402
-import make_release  # noqa: E402
+import app_updater
+import keygen
+import make_release
 
 
 def _ensure_utf8_stdio() -> None:

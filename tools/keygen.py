@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """生成 Ed25519 更新签名密钥（零依赖，纯标准库）。
 
 用法：
@@ -20,7 +19,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "updater") not in sys.path:
     sys.path.insert(0, str(_ROOT / "updater"))
-from app_updater import ed25519_publickey, public_key_id  # noqa: E402
+from app_updater import ed25519_publickey, public_key_id
 
 
 def _ensure_utf8_stdio() -> None:
