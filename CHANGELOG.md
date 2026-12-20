@@ -2,6 +2,29 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.2] - 2026-12-21
+
+按《win-auto-update 五次复查与全面优化建议》完成 P1/P2/P3 整改，并按要求同步打包发布源码版本（GitHub/Gitee tag + Release）。
+
+### 修复与加固
+- **P1-1 版本单调/线上版本检查**：`bump_version.py` 默认只允许 `new > current`（相等允许），降级需 `--allow-downgrade`；`--tag` 拒绝低于现存 `v*` tag 的版本。`publish_release.py` 构建前抓取各源线上 manifest（Gitee 走 Contents API），线上版本高于待发布默认拒绝、等于自动按同版本重发、只有 `--allow-downgrade` 才放行回退；抓取/解析失败默认失败，离线环境可显式 `--offline-check`。工作流增加“输入版本必须大于 autoupdate.json 当前版本”的前置校验。
+- **P1-2 发布 workflow 时序与触发**：版本提交先只推分支，**发布与回读校验成功后才创建/校验 tag**（已存在 tag 只校验指向、绝不 force 移动）；移除 `git tag -f`/`git push -f`；增加 `concurrency: {group: publish-release, cancel-in-progress: false}`，只允许分支 dispatch；发布后显式 `gh workflow run mirror-gitee.yml`（可配 `MIRROR_TOKEN`，失败告警）；GitHub 创建 Release 时指定 `target_commitish`。
+- **P2-1 bump 非事务**：改为先完整读取并校验 config/client、内存生成新文本，再写 config → client；client 写失败回滚 config 原文。
+- **P2-2 老模板升级补齐新增测试**：`.autoupdate-template.json` 增加 `schema_version` 与 `options`（`include_tests`/`include_ci`）；`--upgrade` 按选项补齐新增 `tests/test_init_and_publish.py` 与脚手架，老 meta 无 options 时自动推断 `include_tests`，`--no-tests` 工程仍不新增 tests。
+- **P2-3 回滚失败/备份加固**：每次安装使用唯一备份目录 `backup/<from>-<timestamp>_<pid>_<uuid>`，bat 不再 `rmdir` 旧备份，备份已存在即 `backup_failed`；成功/失败结果行带 `backup=`/`log=`；`rollback_failed` 不自动启动 exe；`install()` 发现未消费的 `rollback_failed` 时拒绝新更新直到人工处理；`consume_update_result()` 成功时只清理本轮备份。
+- **P2-4 日志轮转**：每次安装写独立 `apply_update_<stamp>.log`；`cleanup()` 清理超过 24h 的遗留 bat/日志并最多保留最近 10 份 `apply*.log`。
+- **P2-5 抗回滚/冻结保护**：manifest 支持可选 `expires` 与带时区 `published_at`（make_release 默认生成 UTC `Z`，新增 `--published-at`/`--expires`）；客户端过期（含 `expires <= now`）直接拒绝；`state.json` 记录 `highest_seen_version`/`highest_published_at`，同通道拒绝版本或发布时间回退的 manifest（`allow_rollback=True` 仅人工应急且不降低水位）；SECURITY/指南说明密钥轮换流程与吊销限制。
+- **P2-6 全部源 skipped 仍返回 0**：汇总要求至少一个源完成发布（`ok`/`manual`/`dry-run`），否则返回非零并明确“没有任何源完成发布”；缺 token 的源在构建/联网前跳过。
+- **P2-7 Gitee 发布/回读契约**：Contents API 路径先尝试 `%2F` 编码，404/405 回退保留 `/`；已有 Release 尽力 PATCH 更新说明/预发布标记（失败告警继续）；文档补充 Gitee 重发与手工校验说明。
+- **P2-8 附件替换与空 notes**：GitHub/Gitee 替换附件前尽量下载备份旧包，删除后上传失败会尝试恢复旧字节再抛错；GitHub PATCH 始终写 `body`（`notes=""` 可清空旧说明）。
+- **P2-9 初始化脚手架**：`init_project.py --with-ci` 生成参数化 `.github/workflows/ci.yml`、`pyproject.toml`、`SECURITY.md`、`README.md` 骨架并记入 meta options 供升级维护。
+- **P2-10 校验单一来源**：`app_updater.py` 增加 `APP_NAME_RE`/`PLATFORM_RE`/`validate_exe_name` 作为唯一契约（拒绝首尾空格/点、Windows 保留设备名）；`make_release.py`/`publish_release.py`/`init_project.py` 统一复用。
+- **P3 收尾**：退避窗口日志每次只提示一次（state `backoff_logged` 节流）；新增 `UpdateSession` / `AutoUpdater.session()` 统一持锁并补文档；CHANGELOG 1.4.1 测试数字更正为“101 项中 99 通过、2 跳过”；补齐 P1/P2 回归测试。
+
+### 测试与发布
+- 新增回归：线上高版本拒绝/allow-downgrade/同版本重发、线上版本抓取解析、bump 降级与事务回滚、tag 单调、旧 meta 升级补新测试、`--with-ci` 脚手架、Gitee PATCH/附件恢复、GitHub 空 notes/附件恢复、workflow 顺序与保护、过期/抗回滚/退避节流/`UpdateSession`/rollback_failed 守卫/唯一备份与日志轮转；共 122 项（119 通过、3 项 Windows-only 跳过），`ruff check .` 通过，`tools/self_test.py` 通过；`init_project` 生成工程独立运行同样通过。
+- 按用户长期约定完成完整打包发布：更新版本号到 1.4.2，同步 GitHub/Gitee `main`，创建 `v1.4.2` tag 与 Release，并提供对应源码 zip。
+
 ## [1.4.1] - 2026-12-20
 
 按《win-auto-update 四次复查报告》完成 P1/P2/P3 整改：修复主流程阻断、Windows 盘符回归与升级基线数据丢失，并收紧发布验证与 CLI 语义。
@@ -19,7 +42,7 @@
 - **P3 收尾**：循环防误装提示附带 `state.json` 路径与 `last_install` 清理方法，当前版本达到目标时自动清理；退避命中打印跳过日志；文档补充 `failure_backoff` 与 Gitee 清单提交噪音说明。
 
 ### 测试
-- 新增回归：同目录 dry-run→publish、盘符/UNC 构造期校验、升级二次基线与 `--overwrite-local`、`--no-tests` 升级不新增 tests、prerelease GitHub API 回读、Gitee Contents API 回读、key-id 移除、staging 负例、`--republish`/`--allow-downgrade` 等；共 101 项通过（2 项 Windows-only 跳过），`ruff check .` 通过；`init_project` 生成的目标工程直接运行复制过去的测试同样 101 项通过。
+- 新增回归：同目录 dry-run→publish、盘符/UNC 构造期校验、升级二次基线与 `--overwrite-local`、`--no-tests` 升级不新增 tests、prerelease GitHub API 回读、Gitee Contents API 回读、key-id 移除、staging 负例、`--republish`/`--allow-downgrade` 等；共 101 项（99 通过、2 项 Windows-only 跳过），`ruff check .` 通过；`init_project` 生成的目标工程直接运行复制过去的测试同样 101 项（99 通过、2 跳过）。
 
 ## [1.4.0] - 2026-12-20
 

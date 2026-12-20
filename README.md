@@ -13,6 +13,7 @@ Windows exe 自动在线更新（无服务器 · Python 3.10+ / PyInstaller）�
 - **安装目录必须在用户可写位置**（推荐 `%LOCALAPPDATA%\Programs\<App>`），不要装进 `Program Files`；**用户数据不要放安装目录**（替换会镜像式删除旧文件，数据请放 `%APPDATA%` / `%LOCALAPPDATA%` 下自己的子目录）。
 - 替换过程先备份、失败自动回滚；结果写入 `update_result.txt`（含 `status=wait_timeout` 安全中止），请在新版本启动时调用 `consume_update_result()` 读取并提示用户。
 - 面向外部用户分发前，请为 exe 做 Authenticode 代码签名，并通过 `AutoUpdater(..., exe_verifier=...)` 校验签名者；杀毒软件可能拦截自动替换自身 exe。
+- **抗回滚/冻结保护**：manifest 可选 `expires`（UTC ISO8601，过期即拒绝）与 `published_at`（UTC）；客户端在 `state.json` 记录已见最高版本/发布时间，同通道默认拒绝回退的 manifest，人工应急可构造 `AutoUpdater(..., allow_rollback=True)`。`expires` 只缓解冻结攻击，无法替代短周期检查与密钥保护。
 - 预发布版本按 SemVer 2.0 比较：`1.2.0-beta.1 < 1.2.0-beta.2 < 1.2.0`；`app_name` 仅允许字母数字与 `._-`（1–64 位）。
 - 私钥不要提交到仓库：用 `tools/keygen.py` 生成后离线保存或放 CI Secret。
 
@@ -40,6 +41,7 @@ python tools/keygen.py --out keys/update_private.key
 python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1.0.0 \
     --github-repo "$REPO" --gitee-repo "$REPO" \
     --sign-key keys/update_private.key
+# 需要同时生成 CI / pyproject.toml / SECURITY.md / README.md 骨架时加 --with-ci
 ```
 
 生成：`autoupdate.json`（发布配置：应用名/exe/路径/更新源，含 `template_version`）、`autoupdate_config.py`（客户端常量，已含 `MANIFEST_URLS` 与自动推导的 `TRUSTED_KEYS`）、`AUTOUPDATE.md`（本项目接入说明）、`.autoupdate-template.json`（模板版本与文件哈希，用于后续升级）；同时复制 `updater/app_updater.py`、`tools/*`、`examples/` 与回归测试到目标工程，并在 `.gitignore` 追加 `keys/`、`*.key`、`release/`、`__pycache__/`。若 `--sign-key` 在目标目录外，配置只写约定相对路径 `keys/update_private.key`，发布时用 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。
@@ -58,13 +60,14 @@ updater = AutoUpdater(
     trusted_keys=cfg.TRUSTED_KEYS,
     log=print,
 )
-result = updater.consume_update_result()   # 上次替换结果：失败时提示用户；成功后自动清理 backup
+result = updater.consume_update_result()   # 上次替换结果：失败时提示用户；成功后自动清理对应 backup
 updater.cleanup()
-manifest = updater.check()                 # 并发探测全部源，取最高版本；不抛异常
-if manifest:
-    updater.download(progress=lambda done, total: True)
-    updater.extract()
-    updater.install()                      # 返回后主程序必须马上退出（sys.exit(0) / os._exit(0)）
+# 推荐用 UpdateSession 在一次更新流程中统一持有实例锁（防止中途 cleanup 删下载包/staging）
+with updater.session() as session:
+    if session.check():                    # 并发探测全部源，取最高版本；不抛异常
+        session.download(progress=lambda done, total: True)
+        session.extract()
+        session.install()                  # 返回后主程序必须马上退出（sys.exit(0) / os._exit(0)）
 ```
 
 4. 打包并发布（产物默认在 `release/<source>/`：`$APP_NAME-1.0.0-win64.zip` 与已签名 `latest.json`；工作流示例会自动从 `autoupdate.json` 读取应用名、exe 名与产物路径）：
@@ -87,11 +90,13 @@ python tools/publish_release.py --version 1.0.0 --notes "修复若干问题"
 - `gitee-release`：用 `GITEE_TOKEN` 创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；每次发布会向目标分支提交一条 `chore: 更新 ... 更新清单` 提交（预期行为，可用 source `branch` 指向独立分支隔离）；
 - `static`：只生成产物并打印手动上传提示（OSS/COS/自建静态站点）。
 
-发布前会校验版本一致性（不一致直接拒绝并提示先跑 `bump_version.py`）；同版本重发自动按 `--republish` 处理（dry-run 后直接正式发布不会失败），更低版本默认拒绝，只有显式 `--allow-downgrade` 才允许；正式发布后按源回读校验：GitHub 查 Release API 附件（兼容 prerelease/回填旧版本），Gitee 查 Contents API 内容（绕过 raw CDN 缓存），static 仍回读 `manifest_url`（`--no-verify` 可跳过）；多源部分失败会最后汇总并提示 `--source <name>` 补发；CI 可用 `--skip-missing-tokens` 在缺少某源 token 时告警跳过。
+发布前会校验版本一致性（不一致直接拒绝并提示先跑 `bump_version.py`），并抓取各源**线上 manifest 版本**做单调性检查：线上更高版本默认拒绝，`--republish`/同版本仅允许等于，`--allow-downgrade` 才放行；线上抓取失败默认失败（离线环境可显式 `--offline-check`）。同版本重发自动按 `--republish` 处理（dry-run 后直接正式发布不会失败），更低版本默认拒绝；`bump_version.py` 同样默认拒绝降级，需显式 `--allow-downgrade`。正式发布后按源回读校验：GitHub 查 Release API 附件（兼容 prerelease/回填旧版本），Gitee 查 Contents API 内容（绕过 raw CDN 缓存），static 仍回读 `manifest_url`（`--no-verify` 可跳过）；Gitee 已有 Release 会尽力同步说明/预发布标记，替换附件失败会尝试恢复旧包；多源结果末尾汇总，全部源被跳过（没有任何源完成发布）也返回非零并提示 `--source <name>` 补发。`--skip-missing-tokens` 与 `--dry-run` 不发起线上检查。
 
 5. 本地端到端自测（无需外网 / 真实 exe）：`python tools/self_test.py`；单元测试：`python -m unittest discover -s tests -v`；静态检查：`ruff check .`。
 
-6. 升级已接入工程的模板文件（默认不覆盖本地改过的文件）：`python tools/init_project.py --target . --upgrade`；本地有改动时加 `--force` 表示保留本地修改并继续升级其他未改文件，只有明确要覆盖本地修改时才加 `--overwrite-local`；只看计划加 `--print-only`。
+6. 升级已接入工程的模板文件（默认不覆盖本地改过的文件）：`python tools/init_project.py --target . --upgrade`；本地有改动时加 `--force` 表示保留本地修改并继续升级其他未改文件，只有明确要覆盖本地修改时才加 `--overwrite-local`；只看计划加 `--print-only`。模板元数据记录 `schema_version` 与初始化选项（`include_tests` / `include_ci`），升级会按选项补齐新版本新增的测试与脚手架（老元数据缺少 options 时自动推断）。
+
+> 自动发布工作流（`examples/workflows/publish-release.yml`）已加并发保护，只允许在分支上 dispatch；先校验输入版本大于 `autoupdate.json` 当前版本；版本提交只推分支，**发布与回读校验成功后才创建/校验 tag**（已存在 tag 只校验指向、不 force 移动）；发布后显式 `gh workflow run mirror-gitee.yml`（因 `GITHUB_TOKEN` 推送不会触发 push 类 workflow；可配 `MIRROR_TOKEN`）。
 
 > beta 通道提示：GitHub 的 `releases/latest` 只指向非 prerelease，beta 版本请使用 Gitee/static 源或独立清单地址；可用 `init_project.py --config-prefix beta` 生成 `autoupdate-beta.json` / `autoupdate_config_beta.py`，避免覆盖稳定通道配置。
 
