@@ -180,6 +180,54 @@ def _verify_manifest_url(url: str, manifest_path: Path, attempts: int = 3, delay
     raise SystemExit(f"发布后回读校验失败 {url}: {last_err}")
 
 
+def _verify_github_release(repo: str, tag: str, manifest_path: Path, zip_path: Path, token: str) -> None:
+    """GitHub 发布后按 Release API 校验附件（不依赖 releases/latest 别名，兼容 prerelease 与回填旧版本）。"""
+    owner, name = _split_repo(repo, "GitHub")
+    base = f"{_GITHUB_API}/repos/{owner}/{name}"
+    status, body = _http_request("GET", f"{base}/releases/tags/{urllib.parse.quote(tag, safe='')}",
+                                 headers=_github_headers(token))
+    release = _json_or_fail(status, body, f"GitHub 发布后查询 Release {tag}")
+    if release.get("draft"):
+        raise SystemExit(f"GitHub 发布后校验失败：Release {tag} 仍是 draft")
+    assets = release.get("assets") or []
+    if not isinstance(assets, list):
+        assets = []
+    by_name = {str(a.get("name")): a for a in assets if isinstance(a, dict)}
+    for local in (manifest_path, zip_path):
+        asset = by_name.get(local.name)
+        if not asset:
+            raise SystemExit(f"GitHub 发布后校验失败：Release {tag} 缺少附件 {local.name}")
+        size = asset.get("size")
+        if size is not None:
+            try:
+                if int(size) != local.stat().st_size:
+                    raise SystemExit(
+                        f"GitHub 发布后校验失败：附件 {local.name} 大小 {size} != 本地 {local.stat().st_size}"
+                    )
+            except (TypeError, ValueError):
+                pass
+    print(f"[verify] GitHub {repo} {tag}: 附件 {manifest_path.name} / {zip_path.name} 已存在且大小一致")
+
+
+def _verify_gitee_manifest(repo: str, branch: str, rel_path: str, manifest_path: Path, token: str) -> None:
+    """Gitee 发布后按 Contents API 校验仓库内 manifest 字节（绕过 raw CDN 缓存）。"""
+    _split_repo(repo, "Gitee")
+    rel = rel_path.strip("/")
+    encoded = urllib.parse.quote(rel, safe="")
+    status, body = _gitee_req("GET", repo, f"contents/{encoded}", token, params={"ref": branch})
+    info = _json_or_fail(status, body, f"Gitee 发布后读取 {rel}")
+    content = info.get("content")
+    if not isinstance(content, str) or not content:
+        raise SystemExit(f"Gitee 发布后校验失败：{rel} 缺少 content")
+    try:
+        remote = base64.b64decode(content)
+    except Exception as exc:
+        raise SystemExit(f"Gitee 发布后校验失败：{rel} content 不是合法 base64") from exc
+    if remote != manifest_path.read_bytes():
+        raise SystemExit(f"Gitee 发布后校验失败：{branch}:{rel} 内容与本地 manifest 不一致")
+    print(f"[verify] Gitee {repo} {branch}:{rel} API 内容与本地 manifest 一致")
+
+
 def _github_headers(token: str) -> dict:
     return {
         "Authorization": f"Bearer {token}",
@@ -399,7 +447,7 @@ def _summarize_results(results: list[tuple[str, str, str]]) -> int:
         if status == "failed":
             failed.append(name)
     if failed:
-        print(f"[publish] 失败源: {', '.join(failed)}；修复后可用 --source {','.join(failed)} --force 补发")
+        print(f"[publish] 失败源: {', '.join(failed)}；修复后可用 --source {','.join(failed)} 补发（同版本会自动按 --republish 处理）")
         return 1
     return 0
 
@@ -418,7 +466,9 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--exclude", action="append", default=[], help="额外排除 glob（可多次指定）")
     ap.add_argument("--source", action="append", default=None, help="只发布指定源（可多次/逗号分隔；默认 all）")
     ap.add_argument("--dry-run", action="store_true", help="只构建产物并显示将上传的内容，不联网")
-    ap.add_argument("--force", action="store_true", help="允许覆盖同/低版本产物")
+    ap.add_argument("--republish", action="store_true", help="允许同版本重发（仅等于现有 manifest 版本；默认发现同版本也会自动重发）")
+    ap.add_argument("--allow-downgrade", action="store_true", help="显式允许发布低于现有 manifest 的版本（危险，会回退最新清单）")
+    ap.add_argument("--force", action="store_true", help="已弃用：等同 --republish，不再允许降级")
     ap.add_argument("--allow-version-mismatch", action="store_true",
                     help="仅测试：允许 --version 与 autoupdate.json / autoupdate_config.py 不一致")
     ap.add_argument("--no-verify", action="store_true", help="发布后跳过线上 manifest 回读校验")
@@ -525,8 +575,26 @@ def main(argv: list | None = None) -> int:
             build_args += ["--min-version", args.min_version]
         if args.mandatory:
             build_args.append("--mandatory")
-        if args.force:
-            build_args.append("--force")
+        if args.force and not args.republish:
+            print("[warn] --force 已弃用：现在仅等同 --republish（同版本重发），不再允许降级")
+        # 先看本次输出目录已有 manifest：同版本自动重发（让 dry-run -> 正式发布与 CI 重试可直接成功），
+        # 降级仍默认拒绝，只有显式 --allow-downgrade 才透传。
+        existing_version = mr._existing_version(out_dir / manifest_name)
+        if existing_version:
+            try:
+                old_v, new_v = mr.parse_version(existing_version), mr.parse_version(version)
+            except Exception:
+                old_v = new_v = None
+            if old_v is not None and new_v is not None:
+                if new_v == old_v:
+                    build_args.append("--republish")
+                    print(f"[publish] {sname}: 输出目录已有同版本 {existing_version}，自动按同版本重发处理")
+                elif new_v < old_v:
+                    if args.allow_downgrade:
+                        build_args.append("--allow-downgrade")
+                        print(f"[warn] {sname}: 显式允许版本回退 {existing_version} -> {version}（请确认线上清单风险）")
+                    else:
+                        print(f"[publish] {sname}: 输出目录已有更高版本 {existing_version}，将按默认降级保护拒绝")
         for pat in args.exclude:
             build_args += ["--exclude", pat]
 
@@ -549,6 +617,7 @@ def main(argv: list | None = None) -> int:
                 print(f"[dry-run] {sname}: 将上传/提交 {[p.name for p in assets]}（manifest.url 见上）")
                 results.append((sname, "dry-run", "产物已构建"))
                 continue
+            token = None
             if stype == "github-release":
                 token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
                 if not token:
@@ -578,11 +647,16 @@ def main(argv: list | None = None) -> int:
                 raise SystemExit(f"source {sname} 的 type 不支持自动发布: {stype!r}（可选 github-release / gitee-release / static）")
 
             if not args.no_verify:
-                manifest_url = str(source.get("manifest_url") or "").strip()
-                if manifest_url:
-                    _verify_manifest_url(manifest_url, manifest_path)
+                if stype == "github-release":
+                    _verify_github_release(repo, tag, manifest_path, zip_path, token or "")
+                elif stype == "gitee-release":
+                    _verify_gitee_manifest(repo, branch, manifest_rel, manifest_path, token or "")
                 else:
-                    print(f"[verify] {sname}: 未配置 manifest_url，跳过线上回读")
+                    manifest_url = str(source.get("manifest_url") or "").strip()
+                    if manifest_url:
+                        _verify_manifest_url(manifest_url, manifest_path)
+                    else:
+                        print(f"[verify] {sname}: 未配置 manifest_url，跳过线上回读")
             results.append((sname, "ok", f"{tag} 已发布"))
         except (SystemExit, Exception) as exc:
             print(f"[error] {sname}: {exc}")

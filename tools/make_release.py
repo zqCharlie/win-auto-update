@@ -3,19 +3,19 @@
 
 用法（在 Windows / CI 上执行）：
   # onefile：--src 是单个 exe
-  python tools/make_release.py --app YourApp --version 1.3.0 --src dist/YourApp.exe --notes "修复若干问题" \
+  python tools/make_release.py --app YourApp --version 1.4.1 --src dist/YourApp.exe --notes "修复若干问题" \
       --sign-key keys/update_private.key
 
   # onedir：--src 是产物目录（目录里要有 exe）
-  python tools/make_release.py --app YourApp --version 1.3.0 --src dist/YourApp --exe YourApp.exe \
+  python tools/make_release.py --app YourApp --version 1.4.1 --src dist/YourApp --exe YourApp.exe \
       --notes "修复若干问题" --sign-key keys/update_private.key
 
   # 推荐：配置化复用（app / exe / platform / dist / out / sign_key 从 autoupdate.json 读取）
-  python tools/make_release.py --config autoupdate.json --version 1.3.0
+  python tools/make_release.py --config autoupdate.json --version 1.4.1
 
   # Gitee 版 manifest：绝对 url，提交到 Gitee 仓库的 update/latest.json
-  python tools/make_release.py --config autoupdate.json --version 1.3.0 \
-      --out release/gitee --url-base https://gitee.com/<owner>/<repo>/releases/download/v1.3.0
+  python tools/make_release.py --config autoupdate.json --version 1.4.1 \
+      --out release/gitee --url-base https://gitee.com/<owner>/<repo>/releases/download/v1.4.1
 
 安全说明：
   - --sign-key 指向 Ed25519 私钥种子（64 位十六进制，可由 tools/keygen.py 生成）；
@@ -260,7 +260,8 @@ def build_manifest(args, zip_path: Path, exe_name: str) -> dict:
     if args.sign_key:
         seed = _load_private_key(Path(args.sign_key))
         pub = ed25519_publickey(seed)
-        kid = args.key_id or public_key_id(pub)
+        # key_id 必须是公钥指纹，与客户端 trusted_keys 构造期校验一致（不支持任意别名）
+        kid = public_key_id(pub)
         sig = ed25519_sign(seed, canonical_manifest_bytes(manifest))
         manifest["signature"] = sig.hex()
         manifest["key_id"] = kid
@@ -303,9 +304,10 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--url-base", default=None, help="zip 下载目录前缀；给出后 manifest.url 为绝对地址")
     ap.add_argument("--manifest-name", default=None, help="manifest 文件名（可来自配置，默认 latest.json）")
     ap.add_argument("--sign-key", default=None, help="Ed25519 私钥种子文件（可来自配置）")
-    ap.add_argument("--key-id", default=None, help="显式指定 key_id（默认取公钥指纹）")
     ap.add_argument("--exclude", action="append", default=[], help="额外排除的 glob 模式（可多次指定）")
-    ap.add_argument("--force", action="store_true", help="允许覆盖同版本或更低版本旧 manifest")
+    ap.add_argument("--republish", action="store_true", help="允许覆盖同版本旧 manifest（仅等于现有版本；不含降级）")
+    ap.add_argument("--allow-downgrade", action="store_true", help="显式允许生成低于现有 manifest 的版本（危险，会回退最新清单）")
+    ap.add_argument("--force", action="store_true", help="已弃用：等同 --republish，仅允许同版本重发，不再允许降级")
     args = ap.parse_args(argv)
 
     config_path = args.config
@@ -369,20 +371,29 @@ def main(argv: list | None = None) -> int:
         _validate_name(exe_name, _EXE_RE, "--exe")
         if not (src / exe_name).is_file():
             raise SystemExit(f"目录 {src} 下没有 {exe_name}，请检查 --exe")
-    if args.key_id is not None and not args.sign_key:
-        raise SystemExit("--key-id 需要与 --sign-key 一起使用")
-
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
     manifest_path = out / manifest_name
     old_ver = _existing_version(manifest_path)
-    if old_ver and not args.force:
+    if args.force and not args.republish:
+        print("[warn] --force 已弃用：现在仅等同 --republish（允许同版本重发），不再允许版本降级")
+    if old_ver:
         try:
-            newer = parse_version(args._version) > parse_version(old_ver)
+            old_tuple, new_tuple = parse_version(old_ver), parse_version(args._version)
         except Exception:
-            newer = True
-        if not newer:
-            raise SystemExit(f"输出目录已有版本 {old_ver} >= {args._version}，拒绝版本回退/重复（如确需覆盖请加 --force）")
+            old_tuple = new_tuple = None
+        if old_tuple is not None and new_tuple is not None:
+            if new_tuple < old_tuple:
+                if not args.allow_downgrade:
+                    raise SystemExit(
+                        f"输出目录已有版本 {old_ver} > {args._version}，拒绝版本回退"
+                        "（如确需回退请显式加 --allow-downgrade，并确认线上清单风险）"
+                    )
+                print(f"[warn] 显式允许版本回退: {old_ver} -> {args._version}；请确认不会把线上更新清单降级")
+            elif new_tuple == old_tuple and not (args.republish or args.force):
+                raise SystemExit(
+                    f"输出目录已有同版本 {old_ver}，拒绝重复构建（同版本重发请加 --republish）"
+                )
 
     zip_name = f"{app_name}-{args._version}-{platform}.zip"
     tmp_dir = Path(tempfile.mkdtemp(prefix=".release-tmp-", dir=str(out.parent if out.parent.exists() else ".")))

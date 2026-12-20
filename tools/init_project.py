@@ -56,6 +56,7 @@ _COPY_EXTRA_FILES = [
     "tests/test_ed25519.py",
     "tests/test_release.py",
     "tests/test_windows_bat_smoke.py",
+    "tests/test_init_and_publish.py",
 ]
 _GITIGNORE_MARKER = "# win-auto-update"
 _GITIGNORE_LINES = ["keys/", "*.key", "release/", "__pycache__/"]
@@ -275,7 +276,8 @@ def _paths_equal(a: bytes, b: Path) -> bool:
         return False
 
 
-def _upgrade_target(target: Path, *, force: bool, print_only: bool) -> int:
+def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
+                    print_only: bool = False) -> int:
     meta_path = target / ".autoupdate-template.json"
     if not meta_path.is_file():
         raise SystemExit(f"找不到 {meta_path}，无法执行 --upgrade；请确认该工程由 init_project 初始化")
@@ -284,12 +286,12 @@ def _upgrade_target(target: Path, *, force: bool, print_only: bool) -> int:
     except Exception as exc:
         raise SystemExit(f"模板元数据损坏 {meta_path}: {exc}") from exc
     old_files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
-    rels = _copy_plan(True)
+    # 只升级已登记的文件 + 核心工具文件：--no-tests 初始化的工程不会在升级时被塞回 tests/examples/self_test
+    rels = [rel for rel in _COPY_FILES if (_ROOT / rel).is_file()]
+    rels += [rel for rel in _COPY_EXTRA_FILES if rel in old_files and (_ROOT / rel).is_file()]
     to_update, unchanged, conflicts = [], [], []
     for rel in rels:
         src = _ROOT / rel
-        if not src.is_file():
-            continue
         dst = target / rel
         src_bytes = src.read_bytes()
         if dst.is_file():
@@ -303,12 +305,34 @@ def _upgrade_target(target: Path, *, force: bool, print_only: bool) -> int:
                 conflicts.append(rel)
         else:
             to_update.append(rel)
-    if conflicts and not force:
-        listed = "\n".join(f"  - {r}（本地已修改）" for r in conflicts)
-        raise SystemExit(f"以下文件在本地有改动，拒绝覆盖（确认强制覆盖请加 --force）:\n{listed}")
+    overwritten: list[str] = []
+    kept: list[str] = []
+    if conflicts:
+        if overwrite_local:
+            overwritten = list(conflicts)
+            to_update.extend(conflicts)
+        elif force:
+            # --force 在 --upgrade 下只表示“允许继续”，不覆盖本地修改
+            kept = list(conflicts)
+        else:
+            listed = "\n".join(f"  - {r}（本地已修改）" for r in conflicts)
+            raise SystemExit(
+                "以下文件在本地有改动，拒绝升级：\n" + listed +
+                "\n可加 --force 保留本地修改并继续升级其他未修改文件；"
+                "加 --overwrite-local 则强制用模板覆盖本地修改。"
+            )
     print(f"[upgrade] target: {target}")
     print(f"[upgrade] template {meta.get('template_version', '?')} -> {TEMPLATE_VERSION}")
-    print(f"[upgrade] update={to_update} unchanged={unchanged} conflicts_forced={conflicts if force else []}")
+    print(
+        f"[upgrade] update={to_update} unchanged={unchanged} "
+        f"conflicts_kept={kept} conflicts_overwritten={overwritten}"
+    )
+    if str(meta.get("template_version", "?")) != TEMPLATE_VERSION:
+        print(f"[warn] 模板版本变化 {meta.get('template_version', '?')} -> {TEMPLATE_VERSION}，建议查看 CHANGELOG.md")
+    all_template = set(_copy_plan(True))
+    removed_kept = sorted(set(old_files) - all_template)
+    if removed_kept:
+        print(f"[upgrade] 模板已移除但工程仍保留（不自动删除）: {removed_kept}")
     if print_only:
         print("[upgrade] --print-only: 未写入文件")
         return 0
@@ -317,19 +341,18 @@ def _upgrade_target(target: Path, *, force: bool, print_only: bool) -> int:
         dst = target / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(src.read_bytes())
-    new_files = {}
-    for rel in rels:
-        src = _ROOT / rel
-        if not src.is_file():
-            continue
-        dst = target / rel
-        if dst.is_file():
-            new_files[rel] = _sha256_bytes(dst.read_bytes())
+    # 基线始终记录模板源文件哈希（不是磁盘实际哈希）：
+    # 被保留的本地修改不会变成“新模板基线”，下次升级仍会被判为冲突。
+    new_files = {rel: _sha256_bytes((_ROOT / rel).read_bytes()) for rel in rels}
     meta = {"template_version": TEMPLATE_VERSION, "files": new_files}
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", "utf-8")
-    print(f"[ok] 已升级到模板 {TEMPLATE_VERSION}；被本地修改且未加 --force 的文件保持不变")
+    parts = [f"已升级到模板 {TEMPLATE_VERSION}"]
+    if kept:
+        parts.append(f"保留本地修改 {len(kept)} 个（{', '.join(kept)}）")
+    if overwritten:
+        parts.append(f"已按 --overwrite-local 覆盖 {len(overwritten)} 个")
+    print("[ok] " + "；".join(parts))
     return 0
-
 
 def main(argv: list | None = None) -> int:
     _ensure_utf8_stdio()
@@ -346,7 +369,10 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--out", default="release", help="发布产物输出目录（默认 release）")
     ap.add_argument("--sign-key", default=None, help="可选：已有 Ed25519 私钥文件，用于自动填充客户端公钥")
     ap.add_argument("--target", default=None, help="目标工程目录；省略则初始化当前克隆仓库")
-    ap.add_argument("--force", action="store_true", help="允许覆盖已存在的配置/工具文件")
+    ap.add_argument("--force", action="store_true",
+                    help="初始化时覆盖冲突文件；--upgrade 时允许存在本地修改并保留它们（只升级未修改的模板文件）")
+    ap.add_argument("--overwrite-local", action="store_true",
+                    help="--upgrade 时强制用模板覆盖本地修改的文件（危险，不可恢复）")
     ap.add_argument("--print-only", action="store_true", help="只打印计划，不写文件")
     ap.add_argument("--config-prefix", default=None,
                     help="可选通道前缀，如 beta：生成 autoupdate-beta.json / autoupdate_config_beta.py / AUTOUPDATE_BETA.md")
@@ -360,7 +386,8 @@ def main(argv: list | None = None) -> int:
     if args.upgrade:
         if not args.target:
             print("[warn] --upgrade 未指定 --target，将升级当前仓库根目录")
-        return _upgrade_target(target, force=args.force, print_only=args.print_only)
+        return _upgrade_target(target, force=args.force, overwrite_local=args.overwrite_local,
+                               print_only=args.print_only)
 
     app = _validate(args.app, _APP_RE, "--app")
     exe = _validate(args.exe or f"{app}.exe", _EXE_RE, "--exe")
@@ -484,8 +511,8 @@ def main(argv: list | None = None) -> int:
         print("  2) 执行 python tools/keygen.py --out keys/update_private.key 并填写 TRUSTED_KEYS")
     else:
         print(f"  2) 私钥已绑定，勿提交；发布时使用 {sign_key_text}")
-    print(f"  3) 打包后执行 python tools/publish_release.py --version {version} --dry-run")
-    print("  4) 配置 GITHUB_TOKEN / GITEE_TOKEN 后去掉 --dry-run 正式发布")
+    print(f"  3) 打包后执行 python tools/publish_release.py --config {config_name} --version {version} --dry-run")
+    print(f"  4) 配置 GITHUB_TOKEN / GITEE_TOKEN 后去掉 --dry-run 正式发布（继续使用 --config {config_name}）")
     return 0
 
 
