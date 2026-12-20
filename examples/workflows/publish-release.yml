@@ -1,5 +1,6 @@
 # 示例：在 GitHub Actions 中构建 Windows exe 并发布多源更新。
-# 用法：复制到目标仓库 .github/workflows/publish-release.yml，按实际项目修改 PyInstaller 命令与参数。
+# 用法：复制到目标仓库 .github/workflows/publish-release.yml，按实际项目修改 APP_ENTRY 与打包参数。
+# 应用名、exe 名、产物目录全部从 autoupdate.json 读取，不在 workflow 里写死。
 name: Publish Auto Update
 
 on:
@@ -18,6 +19,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # 改成目标项目的 PyInstaller 入口脚本；如有额外 --hidden-import / --add-data，在 Build exe 步骤补充
+  APP_ENTRY: main.py
+
 jobs:
   publish:
     runs-on: windows-latest
@@ -31,11 +36,21 @@ jobs:
       - name: Install build dependencies
         run: python -m pip install --upgrade pip pyinstaller
 
+      - name: Resolve project config from autoupdate.json
+        shell: pwsh
+        run: |
+          python -c "import json,os,pathlib; c=json.load(open('autoupdate.json',encoding='utf-8')); dist=pathlib.Path(c['paths']['dist']); is_exe=dist.suffix.lower()=='.exe'; build=dist.stem if is_exe else dist.name; parent=dist.parent; lines=['APP_NAME='+c['app']['name'],'EXE_NAME='+c['app']['exe'],'BUILD_NAME='+build,'DIST_PARENT='+parent.as_posix(),'DIST_PATH='+dist.as_posix()]; open(os.environ['GITHUB_ENV'],'a',encoding='utf-8').write('\n'.join(lines)+'\n')"
+
       - name: Build exe
         shell: pwsh
         run: |
-          # 改成目标项目的入口脚本/名称；产物需与 autoupdate.json 的 paths.dist / app.exe 对应
-          pyinstaller --noconfirm --onedir --name NotesApp main.py
+          # 入口脚本来自 env.APP_ENTRY；输出目录按 autoupdate.json 的 paths.dist 与 app.exe 对齐
+          pyinstaller --noconfirm --onedir --name "$env:BUILD_NAME" --distpath "$env:DIST_PARENT" "$env:APP_ENTRY"
+          $built = Join-Path $env:DIST_PATH (($env:BUILD_NAME) + ".exe")
+          $target = Join-Path $env:DIST_PATH $env:EXE_NAME
+          if ((Test-Path $built) -and ((Resolve-Path $built).Path -ne (Join-Path (Resolve-Path $env:DIST_PATH).Path $env:EXE_NAME))) {
+            Move-Item -Force $built $target
+          }
 
       - name: Dry run release artifacts
         shell: pwsh
