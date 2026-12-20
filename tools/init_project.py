@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """把 win-auto-update 初始化为一个具体软件的自动更新配置。
 
-两种用法：
+两种用法（APP_NAME / REPO 按目标项目替换，不要写死示例名）：
   1) 克隆本仓库后，直接在仓库根目录执行，生成 autoupdate.json / autoupdate_config.py：
-       python tools/init_project.py --app NotesApp --exe NotesApp.exe --version 1.0.0 \
-           --github-repo yourname/NotesApp --gitee-repo yourname/NotesApp \
+       APP_NAME=YourApp; REPO=yourname/YourApp
+       python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1.0.0 \
+           --github-repo "$REPO" --gitee-repo "$REPO" \
            --sign-key keys/update_private.key
 
   2) 给已有工程接入（复制 updater、发布工具、配置与接入说明到目标目录）：
-       python tools/init_project.py --target ../NotesApp --app NotesApp \
-           --github-repo yourname/NotesApp --sign-key ../NotesApp/keys/update_private.key
+       python tools/init_project.py --target "../$APP_NAME" --app "$APP_NAME" \
+           --exe "$APP_NAME.exe" --github-repo "$REPO" --gitee-repo "$REPO" \
+           --sign-key "../$APP_NAME/keys/update_private.key"
 
 所有项目身份、路径、仓库与 manifest 地址都写入生成的文件，不在 updater 代码里硬编码。
 """

@@ -3,11 +3,11 @@
 
 用法（在 Windows / CI 上执行）：
   # onefile：--src 是单个 exe
-  python tools/make_release.py --app MyApp --version 1.3.0 --src dist/MyApp.exe --notes "修复若干问题" \
+  python tools/make_release.py --app YourApp --version 1.3.0 --src dist/YourApp.exe --notes "修复若干问题" \
       --sign-key keys/update_private.key
 
   # onedir：--src 是产物目录（目录里要有 exe）
-  python tools/make_release.py --app MyApp --version 1.3.0 --src dist/MyApp --exe MyApp.exe \
+  python tools/make_release.py --app YourApp --version 1.3.0 --src dist/YourApp --exe YourApp.exe \
       --notes "修复若干问题" --sign-key keys/update_private.key
 
   # 推荐：配置化复用（app / exe / platform / dist / out / sign_key 从 autoupdate.json 读取）
