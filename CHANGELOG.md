@@ -10,6 +10,7 @@
 - **R-1 保留上次更新结果**：`install()` 不再调用 `consume_update_result()`、不再提前删除 `update_result.txt` 或 `backup/`；bat 的 `FROMVER` 改用 `install()` 时的 `current_version`。
 - **R-2 实例锁生命周期**：`_install()` 在目录创建、写 bat、拉起进程等失败路径释放锁；`download_and_install()` 全程只获取一次实例锁，失败释放、成功持有到进程退出。
 - **R-3 等待超时安全中止**：`_APPLY_BAT` 使用 `ping -n 2`（约 1 秒/轮）实际等待；超时进入 `:wait_timeout`，只写 `status=wait_timeout` 后退出，不备份、不覆盖、不触碰安装目录；`backup_failed` / `rolled_back` 在 `AUTOSTART=1` 时重启旧版；`render_apply_bat()` 新增 `wait_seconds=60`（1..600）。
+- **覆盖强制同时间文件**：`robocopy` 覆盖阶段增加 `/IS`，确保同名同大小/同时间戳的新文件也会被写入（修复 Windows bat 冒烟在部分 Python 版本下因 7 字节测试文件时间戳相同被跳过）。
 - **R-4 `cleanup()` 尊重实例锁**：非阻塞获取锁失败或本实例更新中则跳过，避免删除另一实例的 `.part` / `staging`。
 - **R-5 严格 SemVer 2.0**：`VERSION_RE` 拒绝非法前导零/空段；`parse_version()` 支持预发布比较（`1.2.0-beta.1 < 1.2.0-beta.2 < 1.2.0`）、忽略 `+build`，非法版本抛 `ValueError`。
 
