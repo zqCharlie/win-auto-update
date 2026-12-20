@@ -331,10 +331,14 @@ def main(argv: list | None = None) -> int:
     elif not args.out.is_absolute() and cfg_base:
         args.out = (cfg_base / args.out).resolve()
     if args.sign_key is None:
-        key_cfg = _config_path(cfg_base, cfg_paths.get("sign_key"))
-        args.sign_key = str(key_cfg) if key_cfg and key_cfg.exists() else None
-        if key_cfg and not key_cfg.exists():
-            print(f"[warn] 配置中的 sign_key 不存在: {key_cfg}；将生成未签名 manifest")
+        env_key = os.environ.get("AUTOUPDATE_SIGN_KEY")
+        if env_key:
+            args.sign_key = env_key
+        else:
+            key_cfg = _config_path(cfg_base, cfg_paths.get("sign_key"))
+            args.sign_key = str(key_cfg) if key_cfg and key_cfg.exists() else None
+            if key_cfg and not key_cfg.exists():
+                print(f"[warn] 配置中的 sign_key 不存在: {key_cfg}；将生成未签名 manifest")
     for required, flag in ((args.app, "--app"), (args.version, "--version"), (args.src, "--src")):
         if not required:
             raise SystemExit(f"缺少 {flag}（可命令行传入，或写入 autoupdate.json）")

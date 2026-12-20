@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -29,6 +30,7 @@ if str(_ROOT / "updater") not in sys.path:
     sys.path.insert(0, str(_ROOT / "updater"))
 
 from app_updater import VERSION_RE, ed25519_publickey, public_key_id  # noqa: E402
+from app_updater import __version__ as TEMPLATE_VERSION  # noqa: E402
 
 _APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EXE_RE = re.compile(r'^[^\\/:*?"<>|\x00-\x1f]+\.exe$', re.IGNORECASE)
@@ -36,6 +38,7 @@ _PLATFORM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _MANIFEST_NAME_RE = re.compile(r"^[^\\/:*?\"<>|]+\.json$")
+_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 
 _COPY_FILES = [
     "updater/app_updater.py",
@@ -43,7 +46,44 @@ _COPY_FILES = [
     "tools/keygen.py",
     "tools/make_release.py",
     "tools/publish_release.py",
+    "tools/bump_version.py",
 ]
+_COPY_EXTRA_FILES = [
+    "tools/self_test.py",
+    "examples/main_with_autoupdate.py",
+    "examples/workflows/publish-release.yml",
+    "tests/test_updater.py",
+    "tests/test_ed25519.py",
+    "tests/test_release.py",
+    "tests/test_windows_bat_smoke.py",
+]
+_GITIGNORE_MARKER = "# win-auto-update"
+_GITIGNORE_LINES = ["keys/", "*.key", "release/", "__pycache__/"]
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _copy_plan(include_tests: bool) -> list[str]:
+    return list(_COPY_FILES) + (list(_COPY_EXTRA_FILES) if include_tests else [])
+
+
+def _merge_gitignore(existing: str) -> tuple[str, bool]:
+    lines = existing.splitlines()
+    stripped = {ln.strip() for ln in lines}
+    missing = [ln for ln in _GITIGNORE_LINES if ln not in stripped]
+    if not missing:
+        return existing, False
+    out = existing
+    if out and not out.endswith("\n"):
+        out += "\n"
+    if _GITIGNORE_MARKER not in lines:
+        if out and not out.endswith("\n\n"):
+            out += "\n"
+        out += _GITIGNORE_MARKER + "\n"
+    out += "\n".join(missing) + "\n"
+    return out, True
 
 
 def _ensure_utf8_stdio() -> None:
@@ -81,7 +121,7 @@ def _read_trusted_key(sign_key: Path | None) -> tuple[dict[str, str], str]:
 def _build_config(app: str, exe: str, version: str, platform: str,
                   github_repo: str | None, gitee_repo: str | None,
                   branch: str, manifest_name: str, dist: str, out: str,
-                  sign_key_text: str) -> dict:
+                  sign_key_text: str, client_config: str = "autoupdate_config.py") -> dict:
     sources = []
     if github_repo:
         sources.append({
@@ -105,6 +145,7 @@ def _build_config(app: str, exe: str, version: str, platform: str,
         })
     return {
         "schema_version": 1,
+        "template_version": TEMPLATE_VERSION,
         "app": {
             "name": app,
             "exe": exe,
@@ -116,6 +157,7 @@ def _build_config(app: str, exe: str, version: str, platform: str,
             "out": out,
             "sign_key": sign_key_text,
             "manifest_name": manifest_name,
+            "client_config": client_config,
         },
         "release": {
             "notes": "",
@@ -156,7 +198,8 @@ TRUSTED_KEYS = {{
 
 
 def _render_guide(app: str, exe: str, version: str, github_repo: str | None,
-                  gitee_repo: str | None, branch: str, manifest_name: str) -> str:
+                  gitee_repo: str | None, branch: str, manifest_name: str,
+                  config_name: str = "autoupdate.json", client_name: str = "autoupdate_config.py") -> str:
     lines = [
         f"# {app} 自动更新接入说明",
         "",
@@ -164,11 +207,11 @@ def _render_guide(app: str, exe: str, version: str, github_repo: str | None,
         "",
         "## 1. 客户端接入",
         "",
-        "将 `updater/app_updater.py` 与 `autoupdate_config.py` 一起打进 exe，并在主程序启动时：",
+        f"将 `updater/app_updater.py` 与 `{client_name}`（导入名通常为 `{Path(client_name).stem}`）一起打进 exe，并在主程序启动时：",
         "",
         "```python",
         "from app_updater import AutoUpdater",
-        "import autoupdate_config as cfg",
+        f"import {Path(client_name).stem} as cfg",
         "",
         "updater = AutoUpdater(",
         "    app_name=cfg.APP_NAME,",
@@ -181,22 +224,25 @@ def _render_guide(app: str, exe: str, version: str, github_repo: str | None,
         "```",
         "",
         "先执行 `python tools/keygen.py --out keys/update_private.key` 生成密钥，",
-        "再把打印出的公钥填到 `autoupdate_config.py` 的 `TRUSTED_KEYS`（若初始化时已传 `--sign-key` 会自动填好）。",
+        f"再把打印出的公钥填到 `{client_name}` 的 `TRUSTED_KEYS`（若初始化时已传 `--sign-key` 会自动填好）。",
         "私钥不要提交到仓库。",
         "",
         "## 2. 打包并发布",
         "",
-        "把 PyInstaller 产物放到 `paths.dist`（当前配置见 `autoupdate.json`），然后：",
+        f"把 PyInstaller 产物放到 `paths.dist`（当前配置见 `{config_name}`），然后：",
         "",
         "```bash",
-        "# 先生成并本地校验（不联网，推荐先跑）",
-        f"python tools/publish_release.py --version {version} --dry-run",
+        "# 1) 同步版本号（修改配置与客户端常量，避免版本不一致循环自更新）",
+        f"python tools/bump_version.py {version} --config {config_name}",
         "",
-        "# 真实上传（需要 GITHUB_TOKEN / GITEE_TOKEN，见下）",
-        f"python tools/publish_release.py --version {version} --notes \"{version} 更新说明\"",
+        "# 2) 先生成并本地校验（不联网，推荐先跑）",
+        f"python tools/publish_release.py --config {config_name} --version {version} --dry-run",
+        "",
+        "# 3) 真实上传（需要 GITHUB_TOKEN / GITEE_TOKEN，见下）",
+        f"python tools/publish_release.py --config {config_name} --version {version} --notes \"{version} 更新说明\"",
         "```",
         "",
-        "只生成单个源的清单也可继续使用 `tools/make_release.py --config autoupdate.json --version ...`。",
+        f"只生成单个源的清单也可继续使用 `tools/make_release.py --config {config_name} --version ...`。",
         "",
         "## 3. 更新源",
         "",
@@ -229,10 +275,66 @@ def _paths_equal(a: bytes, b: Path) -> bool:
         return False
 
 
+def _upgrade_target(target: Path, *, force: bool, print_only: bool) -> int:
+    meta_path = target / ".autoupdate-template.json"
+    if not meta_path.is_file():
+        raise SystemExit(f"找不到 {meta_path}，无法执行 --upgrade；请确认该工程由 init_project 初始化")
+    try:
+        meta = json.loads(meta_path.read_text("utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"模板元数据损坏 {meta_path}: {exc}") from exc
+    old_files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    rels = _copy_plan(True)
+    to_update, unchanged, conflicts = [], [], []
+    for rel in rels:
+        src = _ROOT / rel
+        if not src.is_file():
+            continue
+        dst = target / rel
+        src_bytes = src.read_bytes()
+        if dst.is_file():
+            cur = dst.read_bytes()
+            if cur == src_bytes:
+                unchanged.append(rel)
+                continue
+            if old_files.get(rel) == _sha256_bytes(cur):
+                to_update.append(rel)
+            else:
+                conflicts.append(rel)
+        else:
+            to_update.append(rel)
+    if conflicts and not force:
+        listed = "\n".join(f"  - {r}（本地已修改）" for r in conflicts)
+        raise SystemExit(f"以下文件在本地有改动，拒绝覆盖（确认强制覆盖请加 --force）:\n{listed}")
+    print(f"[upgrade] target: {target}")
+    print(f"[upgrade] template {meta.get('template_version', '?')} -> {TEMPLATE_VERSION}")
+    print(f"[upgrade] update={to_update} unchanged={unchanged} conflicts_forced={conflicts if force else []}")
+    if print_only:
+        print("[upgrade] --print-only: 未写入文件")
+        return 0
+    for rel in to_update:
+        src = _ROOT / rel
+        dst = target / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(src.read_bytes())
+    new_files = {}
+    for rel in rels:
+        src = _ROOT / rel
+        if not src.is_file():
+            continue
+        dst = target / rel
+        if dst.is_file():
+            new_files[rel] = _sha256_bytes(dst.read_bytes())
+    meta = {"template_version": TEMPLATE_VERSION, "files": new_files}
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    print(f"[ok] 已升级到模板 {TEMPLATE_VERSION}；被本地修改且未加 --force 的文件保持不变")
+    return 0
+
+
 def main(argv: list | None = None) -> int:
     _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="初始化具体软件的自动更新配置（模板可复用）")
-    ap.add_argument("--app", required=True, help="应用名（字母数字与 ._-，1-64 位）")
+    ap.add_argument("--app", default=None, help="应用名（字母数字与 ._-，1-64 位；--upgrade 时可省略）")
     ap.add_argument("--exe", default=None, help="主 exe 文件名（默认 <app>.exe）")
     ap.add_argument("--version", default="1.0.0", help="初始应用版本（默认 1.0.0）")
     ap.add_argument("--platform", default="win64", help="平台标识（默认 win64）")
@@ -246,7 +348,19 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--target", default=None, help="目标工程目录；省略则初始化当前克隆仓库")
     ap.add_argument("--force", action="store_true", help="允许覆盖已存在的配置/工具文件")
     ap.add_argument("--print-only", action="store_true", help="只打印计划，不写文件")
+    ap.add_argument("--config-prefix", default=None,
+                    help="可选通道前缀，如 beta：生成 autoupdate-beta.json / autoupdate_config_beta.py / AUTOUPDATE_BETA.md")
+    ap.add_argument("--no-tests", action="store_true", help="不复制 tests/examples/self_test（已有工程可减少冲突）")
+    ap.add_argument("--upgrade", action="store_true", help="升级目标工程内未修改的模板文件（需存在 .autoupdate-template.json）")
     args = ap.parse_args(argv)
+
+    target = Path(args.target).expanduser().resolve() if args.target else _ROOT.resolve()
+    if target.exists() and not target.is_dir():
+        raise SystemExit(f"--target 不是目录: {target}")
+    if args.upgrade:
+        if not args.target:
+            print("[warn] --upgrade 未指定 --target，将升级当前仓库根目录")
+        return _upgrade_target(target, force=args.force, print_only=args.print_only)
 
     app = _validate(args.app, _APP_RE, "--app")
     exe = _validate(args.exe or f"{app}.exe", _EXE_RE, "--exe")
@@ -261,9 +375,17 @@ def main(argv: list | None = None) -> int:
     if not github_repo and not gitee_repo:
         raise SystemExit("至少提供 --github-repo 或 --gitee-repo；其它静态源可稍后在 autoupdate.json 中补充")
 
-    target = Path(args.target).expanduser().resolve() if args.target else _ROOT.resolve()
-    if target.exists() and not target.is_dir():
-        raise SystemExit(f"--target 不是目录: {target}")
+    prefix = None
+    if args.config_prefix:
+        prefix = _validate(args.config_prefix, _PREFIX_RE, "--config-prefix")
+        safe_prefix = prefix.replace("-", "_")
+        config_name = f"autoupdate-{prefix}.json"
+        client_name = f"autoupdate_config_{safe_prefix}.py"
+        guide_name = f"AUTOUPDATE_{prefix.upper().replace('-', '_')}.md"
+    else:
+        config_name = "autoupdate.json"
+        client_name = "autoupdate_config.py"
+        guide_name = "AUTOUPDATE.md"
 
     key_path = Path(args.sign_key).expanduser().resolve() if args.sign_key else None
     trusted_keys, sign_key_text = _read_trusted_key(key_path)
@@ -271,23 +393,28 @@ def main(argv: list | None = None) -> int:
         try:
             sign_key_text = key_path.relative_to(target).as_posix()
         except ValueError:
-            sign_key_text = str(key_path)
+            sign_key_text = "keys/update_private.key"
+            print(
+                "[warn] --sign-key 位于目标目录外，配置中改为约定相对路径 keys/update_private.key；"
+                "请把私钥放到该路径，或发布时设置环境变量 AUTOUPDATE_SIGN_KEY"
+            )
     if not key_path:
         sign_key_text = "keys/update_private.key"
 
     dist = args.dist or f"dist/{app}"
     config = _build_config(app, exe, version, platform, github_repo, gitee_repo,
-                           branch, manifest_name, dist, args.out, sign_key_text)
+                           branch, manifest_name, dist, args.out, sign_key_text, client_name)
     manifest_urls = [s["manifest_url"] for s in config["sources"]]
     generated = {
-        "autoupdate.json": (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        "autoupdate_config.py": _render_client_config(app, exe, version, manifest_urls, trusted_keys).encode("utf-8"),
-        "AUTOUPDATE.md": _render_guide(app, exe, version, github_repo, gitee_repo, branch, manifest_name).encode("utf-8"),
+        config_name: (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        client_name: _render_client_config(app, exe, version, manifest_urls, trusted_keys).encode("utf-8"),
+        guide_name: _render_guide(app, exe, version, github_repo, gitee_repo, branch, manifest_name,
+                                 config_name, client_name).encode("utf-8"),
     }
 
     copies: list[tuple[Path, Path]] = []
     if args.target:
-        for rel in _COPY_FILES:
+        for rel in _copy_plan(not args.no_tests):
             src = _ROOT / rel
             if not src.is_file():
                 raise SystemExit(f"模板文件缺失: {src}")
@@ -306,12 +433,25 @@ def main(argv: list | None = None) -> int:
         listed = "\n".join(f"  - {p}" for p in conflicts)
         raise SystemExit(f"以下文件已存在且内容不同（确认覆盖请加 --force）:\n{listed}")
 
+    gitignore_path = target / ".gitignore"
+    existing_gi = gitignore_path.read_text("utf-8") if gitignore_path.is_file() else ""
+    new_gi, gi_changed = _merge_gitignore(existing_gi)
+    meta_path = target / ".autoupdate-template.json"
+    meta = {
+        "template_version": TEMPLATE_VERSION,
+        "files": {rel: _sha256_bytes((_ROOT / rel).read_bytes()) for rel in _copy_plan(not args.no_tests)},
+    }
+    meta_bytes = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
     print(f"[init] target: {target}")
     for name, data in generated.items():
         print(f"[init] write {target / name} ({len(data)} bytes)")
     if copies:
         for src, dst in copies:
             print(f"[init] copy  {src.relative_to(_ROOT)} -> {dst}")
+    if gi_changed:
+        print(f"[init] update {gitignore_path}（追加 {_GITIGNORE_MARKER} 忽略项）")
+    print(f"[init] write {meta_path}")
     print(f"[init] app={app} exe={exe} version={version} platform={platform} branch={branch}")
     print(f"[init] sources={[s['name'] for s in config['sources']]} manifest={manifest_name}")
     if "<key_id>" in str(trusted_keys):
@@ -334,6 +474,9 @@ def main(argv: list | None = None) -> int:
         if dest.exists() and _paths_equal(data, dest):
             continue
         dest.write_bytes(data)
+    if gi_changed:
+        gitignore_path.write_text(new_gi, "utf-8")
+    meta_path.write_bytes(meta_bytes)
 
     print(f"[ok] 已初始化 {app}；下一步：")
     print("  1) 接入 autoupdate_config.py 与 updater/app_updater.py 到主程序")

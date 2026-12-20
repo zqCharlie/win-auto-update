@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +32,10 @@ if str(_TOOLS) not in sys.path:
 import make_release as mr  # noqa: E402
 
 _REPO_RE = mr.re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_TAG_PREFIX_RE = mr.re.compile(r"^[A-Za-z0-9._-]{0,16}$")
+_BRANCH_RE = mr.re.compile(r"^[A-Za-z0-9._/-]+$")
+_MANIFEST_PATH_RE = mr.re.compile(r"^[A-Za-z0-9._/-]+\.json$")
+_CLIENT_VERSION_RE = mr.re.compile(r"""^APP_VERSION\s*=\s*['"]([^'"]+)['"]""", mr.re.M)
 _GITHUB_API = "https://api.github.com"
 _GITHUB_UPLOAD = "https://uploads.github.com"
 _GITEE_API = "https://gitee.com/api/v5"
@@ -58,7 +63,7 @@ def _http_request(method: str, url: str, *, headers: dict | None = None,
         raise SystemExit(f"请求失败 {method} {url.split('?')[0]}: {exc}") from exc
 
 
-def _expect(status: int, body: bytes, action: str, ok=(200, 201)) -> bytes:
+def _expect(status: int, body: bytes, action: str, ok=(200, 201, 204)) -> bytes:
     if status not in ok:
         text = body[:500].decode("utf-8", "replace")
         raise SystemExit(f"{action} 失败：HTTP {status} {text}")
@@ -93,6 +98,88 @@ def _format_url_base(template: str | None, version: str, tag: str) -> str | None
         raise SystemExit(f"zip_url_base 模板非法: {template!r}（可用 {version}/{tag} 占位）") from exc
 
 
+def _validate_tag_prefix(value: str, label: str = "tag_prefix") -> str:
+    if not isinstance(value, str) or not _TAG_PREFIX_RE.match(value):
+        raise SystemExit(f"非法的 {label}: {value!r}（仅允许字母数字与 ._-，0-16 位）")
+    return value
+
+
+def _validate_branch(value: str, label: str = "branch") -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or ".." in value
+        or not _BRANCH_RE.match(value)
+        or value.startswith("/")
+        or value.endswith("/")
+    ):
+        raise SystemExit(f"非法的 {label}: {value!r}")
+    return value
+
+
+def _validate_manifest_path(value: str, label: str = "manifest_path") -> str:
+    text = str(value or "").strip()
+    parts = text.split("/")
+    if (
+        not text
+        or text.startswith("/")
+        or text.endswith("/")
+        or "\\" in text
+        or ".." in parts
+        or any(p in ("", ".", "..") for p in parts)
+        or not _MANIFEST_PATH_RE.match(text)
+    ):
+        raise SystemExit(f"非法的 {label}: {value!r}（必须是仓库内相对路径且以 .json 结尾）")
+    return text
+
+
+def _read_client_version(base: Path, client_config: str) -> str | None:
+    p = base / client_config
+    if not p.is_file():
+        return None
+    try:
+        text = p.read_text("utf-8")
+    except OSError:
+        return None
+    m = _CLIENT_VERSION_RE.search(text)
+    return m.group(1).strip() if m else None
+
+
+def _verify_manifest_url(url: str, manifest_path: Path, attempts: int = 3, delay: float = 1.5) -> None:
+    """发布后回读线上 manifest，核对 version/sha256/size 与本地一致。"""
+    local = json.loads(manifest_path.read_text("utf-8"))
+    last_err = ""
+    for attempt in range(max(1, attempts)):
+        sep = "&" if "?" in url else "?"
+        req_url = f"{url}{sep}_={int(time.time() * 1000)}"
+        try:
+            status, body = _http_request(
+                "GET", req_url,
+                headers={"Cache-Control": "no-cache", "User-Agent": "win-auto-update-publisher"},
+                timeout=30,
+            )
+            if status == 200:
+                data = json.loads(body.decode("utf-8-sig"))
+                if not isinstance(data, dict):
+                    last_err = "线上 manifest 不是对象"
+                elif data.get("version") != local.get("version"):
+                    last_err = f"version 不一致: 线上={data.get('version')!r} 本地={local.get('version')!r}"
+                elif data.get("sha256") != local.get("sha256"):
+                    last_err = "sha256 不一致"
+                elif data.get("size") != local.get("size"):
+                    last_err = "size 不一致"
+                else:
+                    print(f"[verify] {url} version={data.get('version')} sha256={str(data.get('sha256'))[:12]}...")
+                    return
+            else:
+                last_err = f"HTTP {status}"
+        except Exception as exc:
+            last_err = str(exc)
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    raise SystemExit(f"发布后回读校验失败 {url}: {last_err}")
+
+
 def _github_headers(token: str) -> dict:
     return {
         "Authorization": f"Bearer {token}",
@@ -123,11 +210,13 @@ def publish_github(repo: str, tag: str, version: str, notes: str, assets: list[P
     release_id = release.get("id")
     if not release_id:
         raise SystemExit(f"GitHub Release {tag} 缺少 id")
+    patch = {"prerelease": "-" in version}
     if notes:
-        payload = json.dumps({"body": notes}).encode("utf-8")
-        headers_json = {**headers, "Content-Type": "application/json"}
-        _json_or_fail(*_http_request("PATCH", f"{base}/releases/{release_id}", headers=headers_json, data=payload),
-                      f"GitHub 更新 Release {tag}")
+        patch["body"] = notes
+    payload = json.dumps(patch).encode("utf-8")
+    headers_json = {**headers, "Content-Type": "application/json"}
+    _json_or_fail(*_http_request("PATCH", f"{base}/releases/{release_id}", headers=headers_json, data=payload),
+                  f"GitHub 更新 Release {tag}")
 
     status, body = _http_request("GET", f"{base}/releases/{release_id}/assets?per_page=100", headers=headers)
     _expect(status, body, "GitHub 查询附件")
@@ -260,9 +349,10 @@ def publish_gitee(repo: str, branch: str, tag: str, version: str, notes: str,
         asset_id = asset.get("id") or asset.get("attach_file_id")
         if asset_id:
             st, bd = _gitee_req("DELETE", repo, f"releases/{tag}/attach_files/{asset_id}", token)
-            if st not in (200, 204):
+            if st not in (200, 204, 404):
                 # 兼容部分实例使用 release_id 作为路径参数
-                _gitee_req("DELETE", repo, f"releases/{release_id}/attach_files/{asset_id}", token)
+                st2, bd2 = _gitee_req("DELETE", repo, f"releases/{release_id}/attach_files/{asset_id}", token)
+                _expect(st2, bd2, f"Gitee 删除旧附件 {asset_name}", ok=(200, 204, 404))
     data = zip_path.read_bytes()
     mp_data, ctype = _multipart_file("file", zip_path.name, data)
     status, body = _gitee_req(
@@ -301,6 +391,19 @@ def _norm_sources(selected: list[str] | None, sources: list[dict]) -> list[dict]
     return [s for s in sources if s.get("name") in wanted]
 
 
+def _summarize_results(results: list[tuple[str, str, str]]) -> int:
+    print("\n[publish] 汇总:")
+    failed = []
+    for name, status, detail in results:
+        print(f"  - {name}: {status}" + (f" ({detail})" if detail else ""))
+        if status == "failed":
+            failed.append(name)
+    if failed:
+        print(f"[publish] 失败源: {', '.join(failed)}；修复后可用 --source {','.join(failed)} --force 补发")
+        return 1
+    return 0
+
+
 def main(argv: list | None = None) -> int:
     _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="按配置构建并发布 GitHub/Gitee 自动更新")
@@ -316,6 +419,11 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--source", action="append", default=None, help="只发布指定源（可多次/逗号分隔；默认 all）")
     ap.add_argument("--dry-run", action="store_true", help="只构建产物并显示将上传的内容，不联网")
     ap.add_argument("--force", action="store_true", help="允许覆盖同/低版本产物")
+    ap.add_argument("--allow-version-mismatch", action="store_true",
+                    help="仅测试：允许 --version 与 autoupdate.json / autoupdate_config.py 不一致")
+    ap.add_argument("--no-verify", action="store_true", help="发布后跳过线上 manifest 回读校验")
+    ap.add_argument("--skip-missing-tokens", action="store_true",
+                    help="某源缺少 token 时告警并跳过，不视为失败（CI 多源可选发布）")
     args = ap.parse_args(argv)
 
     cfg, base = mr.load_project_config(args.config)
@@ -336,13 +444,35 @@ def main(argv: list | None = None) -> int:
         str(cfg_paths.get("manifest_name") or "latest.json"),
         mr.re.compile(r"^[^\\/:*?\"<>|]+\.json$"), "manifest_name",
     )
+    client_config = str(cfg_paths.get("client_config") or "autoupdate_config.py")
+    if not args.allow_version_mismatch:
+        cfg_version = str(cfg_app.get("version") or "").strip().lstrip("vV")
+        if cfg_version != version:
+            raise SystemExit(
+                f"版本不一致：autoupdate.json app.version={cfg_version!r}，发布版本={version!r}；"
+                f"请先运行 python tools/bump_version.py {version}"
+            )
+        client_version = _read_client_version(base, client_config)
+        if client_version is not None and client_version != version:
+            raise SystemExit(
+                f"版本不一致：{client_config} APP_VERSION={client_version!r}，发布版本={version!r}；"
+                f"请先运行 python tools/bump_version.py {version}"
+            )
+    if "-" in version:
+        print("[warn] 当前为预发布版本；GitHub releases/latest 不含 prerelease，beta 通道请使用 Gitee/static 源或独立清单地址")
     src = Path(args.src).expanduser().resolve() if args.src else _resolve_path(base, cfg_paths.get("dist"))
     if not src:
         raise SystemExit("缺少 --src 或配置 paths.dist")
     if not src.exists():
         raise SystemExit(f"找不到产物 --src: {src}")
 
-    sign_key = Path(args.sign_key).expanduser().resolve() if args.sign_key else _resolve_path(base, cfg_paths.get("sign_key"))
+    env_sign_key = os.environ.get("AUTOUPDATE_SIGN_KEY")
+    if args.sign_key:
+        sign_key = Path(args.sign_key).expanduser().resolve()
+    elif env_sign_key:
+        sign_key = Path(env_sign_key).expanduser().resolve()
+    else:
+        sign_key = _resolve_path(base, cfg_paths.get("sign_key"))
     if sign_key and not sign_key.is_file():
         if args.dry_run:
             print(f"[warn] 签名私钥不存在: {sign_key}；dry-run 将生成未签名 manifest")
@@ -356,6 +486,7 @@ def main(argv: list | None = None) -> int:
     base_out = _resolve_path(base, cfg_paths.get("out") or "release")
     assert base_out is not None
 
+    results: list[tuple[str, str, str]] = []
     for source in selected_sources:
         if not isinstance(source, dict):
             raise SystemExit("sources 中每一项必须是对象")
@@ -363,14 +494,18 @@ def main(argv: list | None = None) -> int:
         stype = str(source.get("type") or "").strip()
         if not sname or not mr.re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$", sname):
             raise SystemExit(f"非法 source.name: {source.get('name')!r}")
-        tag_prefix = str(source.get("tag_prefix") or "v")
+        tag_prefix = _validate_tag_prefix(str(source.get("tag_prefix")) if source.get("tag_prefix") is not None else "v",
+                                          f"{sname}.tag_prefix")
         tag = f"{tag_prefix}{version}"
         repo = str(source.get("repo") or "").strip()
-        branch = str(source.get("branch") or "main").strip()
+        branch = _validate_branch(str(source.get("branch") or "main").strip(), f"{sname}.branch")
         if stype in ("github-release", "gitee-release"):
             _split_repo(repo, stype)
-        if not branch:
-            raise SystemExit(f"source {sname} 缺少 branch")
+        manifest_rel = str(source.get("manifest_path") or f"update/{manifest_name}")
+        if stype == "gitee-release":
+            manifest_rel = _validate_manifest_path(manifest_rel, f"{sname}.manifest_path")
+        if stype == "github-release" and "-" in version and "/releases/latest/download/" in str(source.get("manifest_url") or ""):
+            print(f"[warn] {sname}: GitHub releases/latest 不包含 prerelease，客户端将无法通过该地址发现 beta {version}")
 
         out_dir = _resolve_path(base, source.get("out")) or (base_out / sname)
         assert out_dir is not None
@@ -401,35 +536,62 @@ def main(argv: list | None = None) -> int:
         if url_base:
             build_args += ["--url-base", url_base]
 
-        print(f"\n=== [{sname}] 构建 {stype} 产物 ===")
-        mr.main(build_args)
-        zip_path = out_dir / f"{app_name}-{version}-{platform}.zip"
-        manifest_path = out_dir / manifest_name
-        if not zip_path.is_file() or not manifest_path.is_file():
-            raise SystemExit(f"构建完成但缺少产物: {zip_path} / {manifest_path}")
-        assets = [zip_path, manifest_path]
+        try:
+            print(f"\n=== [{sname}] 构建 {stype} 产物 ===")
+            mr.main(build_args)
+            zip_path = out_dir / f"{app_name}-{version}-{platform}.zip"
+            manifest_path = out_dir / manifest_name
+            if not zip_path.is_file() or not manifest_path.is_file():
+                raise SystemExit(f"构建完成但缺少产物: {zip_path} / {manifest_path}")
+            assets = [zip_path, manifest_path]
 
-        if args.dry_run:
-            print(f"[dry-run] {sname}: 将上传/提交 {[p.name for p in assets]}（manifest.url 见上）")
-            continue
-        if stype == "github-release":
-            token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-            if not token:
-                raise SystemExit("缺少环境变量 GITHUB_TOKEN（或 GH_TOKEN）")
-            publish_github(repo, tag, version, notes, assets, token)
-        elif stype == "gitee-release":
-            token = os.environ.get("GITEE_TOKEN")
-            if not token:
-                raise SystemExit("缺少环境变量 GITEE_TOKEN")
-            manifest_rel = str(source.get("manifest_path") or f"update/{manifest_name}")
-            publish_gitee(repo, branch, tag, version, notes, zip_path, manifest_path,
-                          manifest_rel, app_name, token)
-        elif stype == "static":
-            print(f"[manual] static 源 {sname}: 请自行把 {zip_path.name} 与 {manifest_name} 上传到对应静态地址。")
-        else:
-            raise SystemExit(f"source {sname} 的 type 不支持自动发布: {stype!r}（可选 github-release / gitee-release / static）")
+            if args.dry_run:
+                print(f"[dry-run] {sname}: 将上传/提交 {[p.name for p in assets]}（manifest.url 见上）")
+                results.append((sname, "dry-run", "产物已构建"))
+                continue
+            if stype == "github-release":
+                token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+                if not token:
+                    msg = "缺少环境变量 GITHUB_TOKEN（或 GH_TOKEN）"
+                    if args.skip_missing_tokens:
+                        print(f"[warn] {sname}: {msg}，已跳过该源")
+                        results.append((sname, "skipped", "缺少 GITHUB_TOKEN"))
+                        continue
+                    raise SystemExit(msg)
+                publish_github(repo, tag, version, notes, assets, token)
+            elif stype == "gitee-release":
+                token = os.environ.get("GITEE_TOKEN")
+                if not token:
+                    msg = "缺少环境变量 GITEE_TOKEN"
+                    if args.skip_missing_tokens:
+                        print(f"[warn] {sname}: {msg}，已跳过该源")
+                        results.append((sname, "skipped", "缺少 GITEE_TOKEN"))
+                        continue
+                    raise SystemExit(msg)
+                publish_gitee(repo, branch, tag, version, notes, zip_path, manifest_path,
+                              manifest_rel, app_name, token)
+            elif stype == "static":
+                print(f"[manual] static 源 {sname}: 请自行把 {zip_path.name} 与 {manifest_name} 上传到对应静态地址。")
+                results.append((sname, "manual", "static 源需手动上传"))
+                continue
+            else:
+                raise SystemExit(f"source {sname} 的 type 不支持自动发布: {stype!r}（可选 github-release / gitee-release / static）")
 
-    print("\n[publish] 完成")
+            if not args.no_verify:
+                manifest_url = str(source.get("manifest_url") or "").strip()
+                if manifest_url:
+                    _verify_manifest_url(manifest_url, manifest_path)
+                else:
+                    print(f"[verify] {sname}: 未配置 manifest_url，跳过线上回读")
+            results.append((sname, "ok", f"{tag} 已发布"))
+        except (SystemExit, Exception) as exc:
+            print(f"[error] {sname}: {exc}")
+            results.append((sname, "failed", str(exc)))
+
+    rc = _summarize_results(results)
+    if rc:
+        raise SystemExit(1)
+    print("[publish] 完成")
     return 0
 
 
