@@ -1,10 +1,12 @@
 """Tkinter 主程序接入 AutoUpdater 的完整示例（线程安全版）。
 
 使用方式：
-  1. 用 `python tools/keygen.py` 生成签名密钥，把打印出的 trusted_keys 填到下面；
-  2. 把仓库里的 updater/app_updater.py 拷贝到本文件同目录（或你的工程根目录）；
-  3. 修改 APP_NAME / APP_VERSION / MANIFEST_URLS / TRUSTED_KEYS；
-  4. 正常用 PyInstaller 打包。打包后的 exe 启动时会在后台检查更新。
+  1. 在仓库根目录执行 `python tools/init_project.py --app 你的应用 --github-repo ...`
+     （或已有工程用 `--target`），自动生成项目专属 `autoupdate_config.py` / `autoupdate.json`；
+  2. 用 `python tools/keygen.py --out keys/update_private.key` 生成签名密钥；
+  3. 本示例优先读取 `autoupdate_config.py`（EXE_NAME / APP_NAME / APP_VERSION / MANIFEST_URLS / TRUSTED_KEYS），
+     没有生成配置时才回退到下面的占位符；
+  4. 正常用 PyInstaller 打包，并把 updater/app_updater.py 与 autoupdate_config.py 一起打进 exe。
 
 线程规则（Tkinter 不是线程安全的）：
   - 工作线程只做网络/文件操作，通过 queue.Queue 投递事件；
@@ -19,23 +21,38 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_ROOT / "updater"), str(_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 try:
     from app_updater import AutoUpdater, UpdateCancelled
 except ModuleNotFoundError:  # 直接在仓库里运行时，从 updater/ 导入
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "updater"))
+    sys.path.insert(0, str(_ROOT / "updater"))
     from app_updater import AutoUpdater, UpdateCancelled
 
-APP_NAME = "MyApp"
-APP_VERSION = "1.2.1"
+try:
+    import autoupdate_config as _cfg
+except ImportError:  # 未执行 init_project.py 时回退到示例占位符
+    _cfg = None
 
-# 示例占位符：换成你自己的仓库地址（GitHub 与 Gitee 默认分支均为 main，按实际填写）
-MANIFEST_URLS = [
-    "https://gitee.com/<owner>/<repo>/raw/main/update/latest.json",
-    "https://github.com/<owner>/<repo>/releases/latest/download/latest.json",
-]
-
-# 用 `python tools/keygen.py` 生成，把 key_id 和公钥（64 位十六进制）填进来
-TRUSTED_KEYS = {"<key_id>": "<64位十六进制Ed25519公钥>"}
+if _cfg is not None:
+    APP_NAME = _cfg.APP_NAME
+    EXE_NAME = getattr(_cfg, "EXE_NAME", f"{APP_NAME}.exe")
+    APP_VERSION = _cfg.APP_VERSION
+    MANIFEST_URLS = list(_cfg.MANIFEST_URLS)
+    TRUSTED_KEYS = dict(_cfg.TRUSTED_KEYS)
+else:
+    APP_NAME = "MyApp"
+    EXE_NAME = "MyApp.exe"
+    APP_VERSION = "1.0.0"
+    # 示例占位符：先运行 python tools/init_project.py 生成真实配置
+    MANIFEST_URLS = [
+        "https://gitee.com/<owner>/<repo>/raw/main/update/latest.json",
+        "https://github.com/<owner>/<repo>/releases/latest/download/latest.json",
+    ]
+    TRUSTED_KEYS = {"<key_id>": "<64位十六进制Ed25519公钥>"}
 
 
 def _configured() -> bool:
@@ -76,6 +93,7 @@ class UpdateApp:
         self.updater = AutoUpdater(
             app_name=APP_NAME,
             current_version=APP_VERSION,
+            exe_name=EXE_NAME,
             manifest_urls=MANIFEST_URLS,
             trusted_keys=TRUSTED_KEYS,
             log=lambda msg: print(msg, flush=True),
