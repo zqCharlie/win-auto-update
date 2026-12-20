@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.1。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.2。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -57,13 +57,16 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 
 __all__ = [
     "VERSION_RE",
     "AutoUpdater",
     "UpdateCancelled",
     "UpdateError",
+    "UpdateSession",
+    "APP_NAME_RE",
+    "PLATFORM_RE",
     "__version__",
     "canonical_manifest_bytes",
     "ed25519_publickey",
@@ -71,6 +74,7 @@ __all__ = [
     "ed25519_verify",
     "parse_version",
     "public_key_id",
+    "validate_exe_name",
     "render_apply_bat",
 ]
 
@@ -80,6 +84,8 @@ VERSION_RE = re.compile(
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
 _APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+APP_NAME_RE = _APP_RE
+PLATFORM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     *[f"COM{i}" for i in range(1, 10)],
@@ -125,6 +131,22 @@ def parse_version(version: str) -> tuple:
         else:
             tokens.append((1, token))
     return (major, minor, patch, 0, tuple(tokens))
+
+
+def validate_exe_name(value: str, label: str = "exe_name") -> str:
+    """校验 Windows exe 文件名，规则与 zip 条目校验保持一致（拒绝首尾空格/点、保留设备名）。"""
+    if not isinstance(value, str):
+        raise ValueError(f"非法的 {label}: {value!r}")
+    text = value
+    if not text or text != text.strip(" .") or not text.lower().endswith(".exe"):
+        raise ValueError(f"非法的 {label}: {value!r}（必须是 .exe 且首尾无空格/点）")
+    stem = text[:-4]
+    if (not stem or stem != stem.rstrip(" .") or any(ch in stem for ch in '/\\:*?"<>|')
+            or any(ord(ch) < 32 for ch in text)):
+        raise ValueError(f"非法的 {label}: {value!r}")
+    if stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"非法的 {label}: {value!r}（Windows 保留设备名）")
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -290,8 +312,8 @@ ping -n 2 127.0.0.1 >nul
 goto wait
 
 :backup
-rem ---- 2) backup current install dir (must succeed) ----
-if exist "%BACKUP%" rmdir /s /q "%BACKUP%"
+rem ---- 2) backup current install dir (unique backup dir; must succeed) ----
+if exist "%BACKUP%" goto backup_failed
 robocopy "%APPDIR%" "%BACKUP%" /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
 if errorlevel 8 goto backup_failed
 
@@ -307,13 +329,13 @@ ping -n 2 127.0.0.1 >nul
 goto copy
 
 :ok
-(echo status=ok& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo time=%DATE% %TIME%) > "%RESULT%"
+(echo status=ok& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo backup=%BACKUP%& echo log=%LOG%& echo time=%DATE% %TIME%) > "%RESULT%"
 if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
 goto end
 
 :backup_failed
 set "RC=%ERRORLEVEL%"
-(echo status=backup_failed& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo time=%DATE% %TIME%) > "%RESULT%"
+(echo status=backup_failed& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo backup=%BACKUP%& echo log=%LOG%& echo time=%DATE% %TIME%) > "%RESULT%"
 if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
 goto end
 
@@ -326,9 +348,10 @@ goto end
 rem ---- 4) copy failed: roll back from backup, never start the new exe ----
 robocopy "%BACKUP%" "%APPDIR%" /E /PURGE /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
 set "RRC=%ERRORLEVEL%"
-if %RRC% LSS 8 (echo status=rolled_back& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo rollback_rc=%RRC%& echo time=%DATE% %TIME%) > "%RESULT%"
-if %RRC% GEQ 8 (echo status=rollback_failed& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo rollback_rc=%RRC%& echo time=%DATE% %TIME%) > "%RESULT%"
-if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
+if %RRC% LSS 8 (echo status=rolled_back& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo rollback_rc=%RRC%& echo backup=%BACKUP%& echo log=%LOG%& echo time=%DATE% %TIME%) > "%RESULT%"
+if %RRC% GEQ 8 (echo status=rollback_failed& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo rollback_rc=%RRC%& echo backup=%BACKUP%& echo log=%LOG%& echo time=%DATE% %TIME%) > "%RESULT%"
+rem rollback_failed 时安装目录状态未知，禁止自动启动 exe；已回滚成功才启动旧版
+if %RRC% LSS 8 if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
 goto end
 
 :end
@@ -350,6 +373,7 @@ def render_apply_bat(
     *,
     backup: str = "",
     work_dir: str = "",
+    log_path: str = "",
     from_version: str = "",
     to_version: str = "",
     wait_seconds: int = 60,
@@ -369,7 +393,7 @@ def render_apply_bat(
         pid=int(pid),
         exe_name=_bat_escape(exe_name),
         autostart="1" if autostart else "0",
-        log=_bat_escape(str(Path(work) / "apply.log")),
+        log=_bat_escape(log_path or str(Path(work) / "apply.log")),
         result=_bat_escape(str(Path(work) / "update_result.txt")),
         from_version=_bat_escape(from_version),
         to_version=_bat_escape(to_version),
@@ -515,6 +539,63 @@ def _release_all_locks() -> None:
         lock.release()
 
 
+def _parse_utc_timestamp(value, label: str) -> float:
+    """解析带时区的 ISO8601 时间戳为 Unix 秒；要求 UTC/带偏移，避免本地时区歧义。"""
+    from datetime import datetime
+    if not isinstance(value, str) or not value.strip():
+        raise UpdateError(f"manifest 的 {label} 不合法")
+    text = value.strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise UpdateError(f"manifest 的 {label} 不是合法 ISO8601: {value!r}") from exc
+    if dt.tzinfo is None:
+        raise UpdateError(f"manifest 的 {label} 必须带 UTC 时区（如 2026-12-21T00:00:00Z）")
+    return dt.timestamp()
+
+
+class UpdateSession:
+    """一次更新流程的持锁上下文：check → download → extract → install 期间不让 cleanup 删除中间产物。
+
+    用法：
+        with updater.session() as s:
+            if s.check():
+                s.download()
+                s.extract()
+                s.install()   # 启动批处理后主程序应立刻退出
+    """
+
+    def __init__(self, updater: "AutoUpdater") -> None:
+        self._updater = updater
+        self._locked = False
+
+    def __enter__(self) -> "UpdateSession":
+        self._updater._acquire_instance_lock()
+        self._locked = True
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._locked:
+            self._locked = False
+            self._updater._release_instance_lock()
+
+    def check(self, *, force: bool = False) -> dict | None:
+        return self._updater.check(force=force)
+
+    def download(self, progress=None) -> Path:
+        with self._updater._lock:
+            return self._updater._download(progress)
+
+    def extract(self) -> Path:
+        with self._updater._lock:
+            return self._updater._extract()
+
+    def install(self, staging: Path | None = None, *, restart: bool = True) -> Path:
+        with self._updater._lock:
+            target = Path(staging) if staging is not None else (self._updater.work_dir / "staging")
+            return self._updater._install(target, restart=restart)
+
+
 class AutoUpdater:
     def __init__(
         self,
@@ -534,6 +615,7 @@ class AutoUpdater:
         source_timeout: float = 5.0,
         check_budget: float = 8.0,
         failure_backoff: int = 600,
+        allow_rollback: bool = False,
         max_manifest_size: int = _MAX_MANIFEST_BYTES,
         max_extract_size: int = _DEFAULT_MAX_EXTRACT_BYTES,
         max_extract_entries: int = _DEFAULT_MAX_EXTRACT_ENTRIES,
@@ -563,6 +645,7 @@ class AutoUpdater:
         self.source_timeout = source_timeout
         self.check_budget = check_budget
         self.failure_backoff = max(0, int(failure_backoff))
+        self.allow_rollback = bool(allow_rollback)
         self.max_manifest_size = max_manifest_size
         self.max_extract_size = max_extract_size
         self.max_extract_entries = max_extract_entries
@@ -780,6 +863,11 @@ class AutoUpdater:
             raise UpdateError("manifest 的 notes 不合法")
         if "mandatory" in manifest and manifest["mandatory"] is not None and not isinstance(manifest["mandatory"], bool):
             raise UpdateError("manifest 的 mandatory 不合法")
+        for field in ("published_at", "expires"):
+            if field in manifest and manifest[field] is not None:
+                ts = _parse_utc_timestamp(manifest[field], field)
+                if field == "expires" and ts <= time.time():
+                    raise UpdateError(f"manifest 已过期（expires={manifest[field]}），拒绝使用")
 
     # ------------------------------------------------------------------ 检查
     def _fetch_manifest(self, source: str) -> dict:
@@ -848,11 +936,15 @@ class AutoUpdater:
                     failed_at = 0.0
                 fail_delta = now - failed_at
                 if self.failure_backoff and 0 <= fail_delta < self.failure_backoff:
-                    remain = max(0, int(self.failure_backoff - fail_delta))
-                    self._emit(
-                        f"[update] 距上次检查失败不足 {max(1, (remain + 59) // 60)} 分钟，已跳过"
-                        f"（failure_backoff={self.failure_backoff}s，force=True 可立即重试）"
-                    )
+                    # 同一次退避窗口只提示一次，避免 UI 高频轮询刷日志
+                    if state.get("backoff_logged") != failed_at:
+                        remain = max(0, int(self.failure_backoff - fail_delta))
+                        self._emit(
+                            f"[update] 距上次检查失败不足 {max(1, (remain + 59) // 60)} 分钟，已跳过"
+                            f"（failure_backoff={self.failure_backoff}s，force=True 可立即重试）"
+                        )
+                        state["backoff_logged"] = failed_at
+                        self._save_state(state)
                     return None
 
             pref = state.get("preferred_index")
@@ -888,6 +980,14 @@ class AutoUpdater:
             best_idx = None
             best = None          # (version_tuple, manifest)
             first_ok_idx = None
+            try:
+                highest_seen = parse_version(str(state.get("highest_seen_version") or ""))
+            except Exception:
+                highest_seen = None
+            try:
+                highest_pub = float(state.get("highest_published_at") or 0) or None
+            except (TypeError, ValueError):
+                highest_pub = None
             for idx in order:  # 按探测顺序（而非完成顺序）处理，结果确定
                 source = self.manifest_urls[idx]
                 if idx in probed:
@@ -897,9 +997,27 @@ class AutoUpdater:
                 if err is not None:
                     self._emit(f"[update] 更新源不可用: {_redact(source)} ({err})")
                     continue
+                ver = parse_version(manifest["version"])
+                if not self.allow_rollback and highest_seen is not None and ver < highest_seen:
+                    self._emit(
+                        f"[update] 拒绝疑似回滚 manifest: {_redact(source)} version={manifest['version']} "
+                        f"< highest_seen_version={state.get('highest_seen_version')}（人工应急可设 allow_rollback=True）"
+                    )
+                    continue
+                pub_raw = manifest.get("published_at")
+                if not self.allow_rollback and pub_raw and highest_pub:
+                    try:
+                        pub_ts = _parse_utc_timestamp(pub_raw, "published_at")
+                    except UpdateError:
+                        pub_ts = None
+                    if pub_ts is not None and pub_ts < highest_pub:
+                        self._emit(
+                            f"[update] 拒绝 published_at 回退的 manifest: {_redact(source)} "
+                            f"{pub_raw} < 已见最高 {state.get('highest_published_at')}（allow_rollback=True 可放行）"
+                        )
+                        continue
                 if first_ok_idx is None:
                     first_ok_idx = idx
-                ver = parse_version(manifest["version"])
                 if best is None or ver > best[0]:
                     best = (ver, manifest)
                     best_idx = idx
@@ -907,6 +1025,7 @@ class AutoUpdater:
             if best is None or best_idx is None:
                 self._emit("[update] 所有更新源都不可用")
                 state["last_failure"] = now
+                state.pop("backoff_logged", None)
                 self._save_state(state)
                 return None
 
@@ -917,8 +1036,20 @@ class AutoUpdater:
             state["last_check"] = now
             state["preferred_index"] = best_idx if is_newer else first_ok_idx
             state.pop("last_failure", None)
+            state.pop("backoff_logged", None)
             # 清理旧版遗留的完整 URL 状态字段，避免泄露签名 query
             state.pop("preferred_source", None)
+            # 抗回滚水位：记录已见最高版本与最高发布时间（allow_rollback 应急时不降低水位）
+            if highest_seen is None or ver > highest_seen:
+                state["highest_seen_version"] = manifest["version"]
+            pub_raw = manifest.get("published_at")
+            if pub_raw:
+                try:
+                    pub_ts = _parse_utc_timestamp(pub_raw, "published_at")
+                    if highest_pub is None or pub_ts > highest_pub:
+                        state["highest_published_at"] = pub_ts
+                except UpdateError:
+                    pass
             # 当前版本已达到上次安装目标，清理防循环标记，避免日后手动回退被误判
             last_install = state.get("last_install")
             last_to = last_install.get("to") if isinstance(last_install, dict) else None
@@ -1130,6 +1261,17 @@ class AutoUpdater:
 
     # ------------------------------------------------------------------ 安装
     def _check_install_preconditions(self, staging: Path) -> None:
+        if self.result_file.is_file():
+            try:
+                prev = self.result_file.read_text("utf-8", errors="replace")
+            except OSError:
+                prev = ""
+            for line in prev.splitlines():
+                if line.strip().replace(" ", "") == "status=rollback_failed":
+                    raise UpdateError(
+                        "上次更新回滚失败，安装目录状态未知；已暂停新更新。"
+                        f"请人工检查并恢复后删除/处理 {self.result_file} 再重试"
+                    )
         if not getattr(sys, "frozen", False):
             raise UpdateError("install() 仅支持 PyInstaller 打包后的 frozen exe；开发态 python 运行禁止覆盖环境")
         staging_resolved = staging.resolve()
@@ -1194,7 +1336,11 @@ class AutoUpdater:
             self._check_install_preconditions(staging)
             self.work_dir.mkdir(parents=True, exist_ok=True)
             version = str((self._manifest or {}).get("version") or "")
-            bat = self.work_dir / f"apply_update_{int(time.time())}_{os.getpid()}_{uuid.uuid4().hex[:8]}.bat"
+            stamp = f"{int(time.time())}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+            bat = self.work_dir / f"apply_update_{stamp}.bat"
+            log_path = self.work_dir / f"apply_update_{stamp}.log"
+            from_safe = self.current_version.replace("/", "_")
+            backup_path = self.backup_dir / f"{from_safe}-{stamp}"
             _write_bat(
                 bat,
                 render_apply_bat(
@@ -1203,8 +1349,9 @@ class AutoUpdater:
                     os.getpid(),
                     self.exe_name,
                     restart,
-                    backup=str(self.backup_dir),
+                    backup=str(backup_path),
                     work_dir=str(self.work_dir),
+                    log_path=str(log_path),
                     from_version=self.current_version,
                     to_version=version,
                 ),
@@ -1239,6 +1386,10 @@ class AutoUpdater:
         with self._lock:
             target = Path(staging) if staging is not None else (self.work_dir / "staging")
             return self._install(target, restart=restart)
+
+    def session(self) -> UpdateSession:
+        """返回一次更新流程的持锁上下文（check/download/extract/install）。"""
+        return UpdateSession(self)
 
     def download_and_install(self, progress=None, *, restart: bool = True) -> Path:
         """下载 -> 校验 -> 解压 -> 启动替换脚本。返回后主程序必须立刻退出。
@@ -1289,7 +1440,24 @@ class AutoUpdater:
                 result.pop(key, None)
         status = result.get("status", "")
         if status == "ok":
-            shutil.rmtree(self.backup_dir, ignore_errors=True)
+            backup_raw = result.get("backup")
+            removed_specific = False
+            if backup_raw:
+                try:
+                    bp = Path(backup_raw).resolve()
+                    root = self.backup_dir.resolve()
+                    if bp == root or root in bp.parents:
+                        shutil.rmtree(bp, ignore_errors=True)
+                        removed_specific = True
+                except Exception:
+                    pass
+            if not removed_specific:
+                shutil.rmtree(self.backup_dir, ignore_errors=True)
+            else:
+                try:
+                    self.backup_dir.rmdir()  # 仅当目录为空时删除
+                except OSError:
+                    pass
             if "to" in result:
                 with self._lock:
                     state = self._load_state()
@@ -1328,14 +1496,22 @@ class AutoUpdater:
                             pass
             except Exception:
                 pass
-            # 清理超过 24h 的遗留替换脚本 / 日志
+            # 清理超过 24h 的遗留替换脚本 / 日志；日志最多保留最近 10 份
             try:
                 cutoff = time.time() - 24 * 3600
                 if self.work_dir.is_dir():
-                    for p in self.work_dir.glob("apply_update_*.bat"):
+                    for pattern in ("apply_update_*.bat", "apply_update_*.log", "apply.log", "apply.log.*"):
+                        for p in self.work_dir.glob(pattern):
+                            try:
+                                if p.is_file() and p.stat().st_mtime < cutoff:
+                                    p.unlink()
+                            except OSError:
+                                pass
+                    logs = [p for p in self.work_dir.glob("apply*.log") if p.is_file()]
+                    logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                    for old_log in logs[10:]:
                         try:
-                            if p.is_file() and p.stat().st_mtime < cutoff:
-                                p.unlink()
+                            old_log.unlink()
                         except OSError:
                             pass
             except Exception:
