@@ -1,17 +1,23 @@
-# Python
+# Python 缓存 / 构建产物
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
-
-# PyInstaller / 发布产物（由 tools/make_release.py 生成，不入库）
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 build/
 dist/
 *.spec
+
+# 发布产物
 release/
 release_gitee/
 
-# 虚拟环境与编辑器
+# 密钥绝对不要提交（用 tools/keygen.py 生成）
+keys/
+*.key
+
+# 虚拟环境 / 编辑器 / 系统文件
 .venv/
 venv/
 .idea/
