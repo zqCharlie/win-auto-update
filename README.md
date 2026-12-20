@@ -2,15 +2,18 @@
 
 Windows exe 自动在线更新（无服务器 · Python 3.10+ / PyInstaller）。更新包与 `latest.json` 放在任意静态可读位置（GitHub / Gitee Releases、OSS/COS、共享盘、本地目录），exe 自己完成 **检查 → 验签 → 下载 → SHA256 校验 → 解压 → 退出 → 事务式替换（备份/失败回滚） → 重启**。
 
-> GitHub 为唯一事实源：<https://github.com/zqCharlie/win-auto-update>（`main`）；Gitee 为自动镜像：<https://gitee.com/zqcharlie9/win-auto-update>。请到 GitHub 提 Issue / PR。
+> **定位说明**：本仓库是通用更新器库/模板，不是可直接分发的业务 App。README 中的 `MyApp`、`<owner>/<repo>` 与 GitHub/Gitee manifest 地址均为示例/占位符；仓库 Release 是源码版本，不包含 `MyApp` 更新包。接入后请用 `tools/make_release.py` 自行发布 zip 与已签名 `latest.json`。
+
+> GitHub 为唯一事实源：<https://github.com/zqCharlie/win-auto-update>（`main`）；Gitee 同步镜像：<https://gitee.com/zqcharlie9/win-auto-update>（当前人工同步；配置 `GITEE_SSH_KEY` / `GITEE_REPO` 后由 mirror workflow 单向自动同步）。请到 GitHub 提 Issue / PR。
 
 ## 安全提示（务必先读）
 
 - **manifest 默认必须带 Ed25519 签名**：客户端需配置 `trusted_keys = {"<key_id>": "<公钥>"}`，未签名 / 被篡改 / 未知 `key_id` 的 manifest 会被拒绝。`allow_unsigned=True` 仅限本地测试。
 - **远程更新源默认只允许 https**；`http` 需显式 `allow_insecure_http=True`，`file://`、UNC、本地盘符需显式 `allow_local_sources=True`。
 - **安装目录必须在用户可写位置**（推荐 `%LOCALAPPDATA%\Programs\<App>`），不要装进 `Program Files`；**用户数据不要放安装目录**（替换会镜像式删除旧文件，数据请放 `%APPDATA%` / `%LOCALAPPDATA%` 下自己的子目录）。
-- 替换过程先备份、失败自动回滚；结果写入 `update_result.txt`，请在新版本启动时调用 `consume_update_result()` 读取并提示用户。
+- 替换过程先备份、失败自动回滚；结果写入 `update_result.txt`（含 `status=wait_timeout` 安全中止），请在新版本启动时调用 `consume_update_result()` 读取并提示用户。
 - 面向外部用户分发前，请为 exe 做 Authenticode 代码签名，并通过 `AutoUpdater(..., exe_verifier=...)` 校验签名者；杀毒软件可能拦截自动替换自身 exe。
+- 预发布版本按 SemVer 2.0 比较：`1.2.0-beta.1 < 1.2.0-beta.2 < 1.2.0`；`app_name` 仅允许字母数字与 `._-`（1–64 位）。
 - 私钥不要提交到仓库：用 `tools/keygen.py` 生成后离线保存或放 CI Secret。
 
 更多安全模型与漏洞报告方式见 [SECURITY.md](SECURITY.md)。
@@ -25,10 +28,10 @@ python tools/keygen.py --out keys/update_private.key
 # 终端会打印 key_id、公钥以及客户端 trusted_keys 配置
 ```
 
-3. 打包并发布（会生成 `MyApp-1.2.0-win64.zip` 与带 `signature`/`key_id` 的 `latest.json`）：
+3. 打包并发布（会生成 `MyApp-1.2.1-win64.zip` 与带 `signature`/`key_id` 的 `latest.json`）：
 
 ```bash
-python tools/make_release.py --app MyApp --version 1.2.0 --src dist/MyApp \
+python tools/make_release.py --app MyApp --version 1.2.1 --src dist/MyApp \
     --sign-key keys/update_private.key --notes "修复若干问题"
 ```
 
@@ -39,7 +42,7 @@ from app_updater import AutoUpdater
 
 updater = AutoUpdater(
     app_name="MyApp",
-    current_version="1.2.0",
+    current_version="1.2.1",
     manifest_urls=[
         "https://gitee.com/<owner>/<repo>/raw/main/update/latest.json",
         "https://github.com/<owner>/<repo>/releases/latest/download/latest.json",
@@ -84,7 +87,7 @@ win-auto-update/
 ├── examples/main_with_autoupdate.py  # 线程安全 Tkinter 接入示例
 ├── docs/技术方案.md          # 架构、API、发布、复用、调整、验收（唯一细节来源）
 ├── tests/                    # unittest 测试集
-└── .github/workflows/        # CI（Windows/Linux × 3.10–3.13）与 Gitee 镜像
+└── .github/workflows/        # CI（Windows/Linux × 3.10–3.14，ruff + unittest + self_test）与 Gitee 镜像
 ```
 
 ## 文档索引
@@ -93,7 +96,7 @@ win-auto-update/
 |---|---|
 | [docs/技术方案.md](docs/技术方案.md) | 架构、信任链与签名、manifest 字段、API 参数、事务式替换、发布流程、复用与二次开发、风险与验收清单 |
 | [SECURITY.md](SECURITY.md) | 威胁模型、支持版本、私密漏洞报告、密钥轮换 |
-| [CHANGELOG.md](CHANGELOG.md) | 版本变更与 1.1.x → 1.2.0 迁移说明 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更与 1.1.x → 1.2.x 迁移说明 |
 | [examples/main_with_autoupdate.py](examples/main_with_autoupdate.py) | 可直接改造的主程序接入示例 |
 
 ## 许可

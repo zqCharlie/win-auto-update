@@ -1,10 +1,10 @@
 [project]
 name = "win-auto-update"
-version = "1.2.0"
+version = "1.2.1"
 description = "无服务器 Windows exe 自动在线更新（Python 标准库 + PyInstaller），支持 Ed25519 签名 manifest 与多数据源"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
 authors = [{ name = "zqCharlie" }]
 keywords = ["windows", "auto-update", "pyinstaller", "ed25519"]
 
@@ -15,8 +15,13 @@ Mirror = "https://gitee.com/zqcharlie9/win-auto-update"
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [tool.setuptools]
-py-modules = []
+package-dir = {"" = "updater"}
+py-modules = ["app_updater"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -24,3 +29,7 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py310"
 line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+per-file-ignores = { "tests/*.py" = ["E402"], "tools/*.py" = ["E402"] }

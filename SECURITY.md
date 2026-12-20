@@ -6,16 +6,18 @@
 
 | 版本 | 支持状态 |
 |---|---|
-| 1.2.x | 支持（安全修复会回合到最新 1.2.x） |
-| ≤ 1.1.x | 不再支持；无 manifest 签名、无输入校验与失败回滚，请升级到 1.2.0+ |
+| 1.2.1 | 支持（当前版本，安全修复优先回合） |
+| 1.2.0 | 建议升级到 1.2.1（修复结果提前消费、锁泄漏、等待超时误覆盖等） |
+| ≤ 1.1.x | 不再支持；无 manifest 签名、无输入校验与失败回滚，请升级到 1.2.1 |
 
-## 安全模型（1.2.0 起）
+## 安全模型（1.2.1 起）
 
 - **信任根在客户端**：客户端内置 `trusted_keys`（Ed25519 公钥映射），`check()` 先验签再比较版本；manifest 任一字段被改、签名缺失、`key_id` 未知都会拒绝该源。
-- **传输**：远程更新源默认只允许 `https`；`http`、`file://`、UNC、本地盘符必须显式开启 `allow_insecure_http` / `allow_local_sources`，仅用于本地自测或内网。
+- **传输**：远程更新源默认只允许 `https`；HTTP 重定向逐跳校验并拒绝 https→http 降级，请求使用 `Accept-Encoding: identity`；`http`、`file://`、UNC、本地盘符必须显式开启 `allow_insecure_http` / `allow_local_sources`，仅用于本地自测或内网。
 - **完整性**：`sha256` 必填（64 位十六进制），下载强制校验；`size` 提供时同时校验。
-- **输入校验**：`version` 严格版本号正则；下载目标路径校验必须位于 `download/` 内；manifest ≤ 1 MiB；zip 解压限制条目数（默认 20000）与总大小（默认 2 GiB），拒绝路径穿越、加密条目、符号链接与非常规文件。
-- **替换事务**：替换前先备份到 `backup/`；覆盖失败自动回滚旧版且不启动新版；结果写入 `update_result.txt`，新版本首次启动通过 `consume_update_result()` 读取。
+- **输入校验**：`version` / `current_version` 使用严格 SemVer 2.0 正则；`app_name` 仅允许 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`；bat 的 `from/to` 版本再次校验；下载目标路径必须位于 `download/` 内；manifest ≤ 1 MiB；zip 解压限制条目数（默认 20000）与总大小（默认 2 GiB），拒绝路径穿越、加密条目、符号链接、非常规文件、Windows 尾随点/空格、ADS 冒号、保留设备名、空段与大小写归一重复条目。
+- **替换事务**：替换前先备份到 `backup/`；覆盖失败自动回滚旧版，`AUTOSTART=1` 时重启旧版；等待旧进程超时写 `status=wait_timeout` 并安全中止，不触碰安装目录；结果写入 `update_result.txt`，新版本首次启动通过 `consume_update_result()` 读取。
+- **并发与结果保留**：更新期间持有非阻塞 `instance.lock`，失败路径必释锁；`cleanup()` 遇锁跳过；`install()` 不提前消费上次结果或删除 `backup/`。
 - **未签名 manifest 不应用于外部分发**：`allow_unsigned=True` 只用于本地测试，客户端默认会拒绝未签名更新。
 
 ## 仍需你自行负责的部分

@@ -2,6 +2,30 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.2.1] - 2026-12-20
+
+按《win-auto-update-二次复查报告》完成 R-1～R-10 整改，重点修复结果提前消费、实例锁泄漏、等待超时误覆盖与发布落盘顺序。
+
+### 修复（R-1～R-5）
+- **R-1 保留上次更新结果**：`install()` 不再调用 `consume_update_result()`、不再提前删除 `update_result.txt` 或 `backup/`；bat 的 `FROMVER` 改用 `install()` 时的 `current_version`。
+- **R-2 实例锁生命周期**：`_install()` 在目录创建、写 bat、拉起进程等失败路径释放锁；`download_and_install()` 全程只获取一次实例锁，失败释放、成功持有到进程退出。
+- **R-3 等待超时安全中止**：`_APPLY_BAT` 使用 `ping -n 2`（约 1 秒/轮）实际等待；超时进入 `:wait_timeout`，只写 `status=wait_timeout` 后退出，不备份、不覆盖、不触碰安装目录；`backup_failed` / `rolled_back` 在 `AUTOSTART=1` 时重启旧版；`render_apply_bat()` 新增 `wait_seconds=60`（1..600）。
+- **R-4 `cleanup()` 尊重实例锁**：非阻塞获取锁失败或本实例更新中则跳过，避免删除另一实例的 `.part` / `staging`。
+- **R-5 严格 SemVer 2.0**：`VERSION_RE` 拒绝非法前导零/空段；`parse_version()` 支持预发布比较（`1.2.0-beta.1 < 1.2.0-beta.2 < 1.2.0`）、忽略 `+build`，非法版本抛 `ValueError`。
+
+### 加固（R-6～R-7）
+- **R-6 发布端安全落盘**：先生成临时 zip → 新 zip 落到 out（不先删旧 zip）→ 同目录临时 manifest 原子 `os.replace` → 最后清理旧 zip；新增 manifest 1 MiB、zip 条目数/解压总量上限、`--min-version <= --version`、`--exclude` 校验、拒绝源目录符号链接与非法成品文件名。
+- **R-7 输入边界**：`current_version` 构造时按 `VERSION_RE` 校验；`app_name` 两端统一 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`；bat 渲染校验 `from/to` 版本，结果文件过滤非法版本；zip 解压拒绝尾随点/空格、冒号/ADS、Windows 保留设备名、空段、大小写归一重复条目并核对文件数；HTTP 重定向逐跳校验协议（拒绝非 http(s) 与 https→http）且请求 `Accept-Encoding: identity`；Ed25519 拒绝 `x==0 && sign==1` 非规范点编码。
+
+### 仓库治理与文档（R-8～R-10）
+- **R-8 定位说明**：README / 技术方案明确本仓库为通用更新器库/模板，`MyApp`、`<owner>/<repo>` 与示例 manifest 为占位符，Release 仅代表源码版本，不含业务更新包。
+- **R-9 双仓治理**：mirror workflow 分支与 tag 分流推送；固定 Gitee ED25519 主机公钥并校验指纹；Gitee 默认分支统一 `main` 并删除旧 `master`；Secrets（`GITEE_SSH_KEY`、`GITEE_REPO`）仍需维护者配置后启用自动同步。
+- **R-10 工程化**：CI 增加 `ruff check .` 与 Python 3.14 矩阵（3.10–3.14）；修正 `pyproject.toml` 打包配置（`package-dir`、`py-modules`、`license`、`build-system`）；新增 `tests/test_windows_bat_smoke.py`（Windows 真实 cmd 冒烟，Linux 跳过）；文档、示例与版本号同步 `1.2.1`。
+
+### 升级说明
+- 从 1.2.0 升级：直接替换 `updater/app_updater.py`（可选更新 `tools/make_release.py`、测试与文档）；已签名 manifest 无需重签，但 `app_name` 必须符合新白名单（1–64 位字母数字开头，仅含 `._-`）。
+- 行为变化：等待主程序退出超时不再尝试覆盖，而是写 `status=wait_timeout` 并保留原安装；下次启动调用 `consume_update_result()` 可看到该结果。
+
 ## [1.2.0] - 2026-12-20
 
 按《win-auto-update 双仓库整改建议》完成 P0 → P1 → P2 全量整改（安全不兼容变更，升级前请阅读「迁移」）。
