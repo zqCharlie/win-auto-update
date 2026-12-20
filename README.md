@@ -23,8 +23,11 @@ Windows exe 自动在线更新（无服务器 · Python 3.10+ / PyInstaller）�
 1. 克隆/复制本仓库到你的工程，生成签名密钥（私钥不要进仓库）：
 
 ```bash
-git clone https://github.com/zqCharlie/win-auto-update.git NotesApp
-cd NotesApp
+# 按实际项目修改变量（Windows PowerShell 用 $APP_NAME = "YourApp"; $REPO = "yourname/$APP_NAME"）
+APP_NAME="YourApp"
+REPO="yourname/$APP_NAME"
+git clone https://github.com/zqCharlie/win-auto-update.git "$APP_NAME"
+cd "$APP_NAME"
 python tools/keygen.py --out keys/update_private.key
 # 终端会打印 key_id、公钥以及客户端 trusted_keys 配置
 ```
@@ -32,8 +35,8 @@ python tools/keygen.py --out keys/update_private.key
 2. 初始化你的项目配置（`--target ../已有工程` 可给已有工程复制接入工具与配置）：
 
 ```bash
-python tools/init_project.py --app NotesApp --exe NotesApp.exe --version 1.0.0 \
-    --github-repo alice/NotesApp --gitee-repo alice/NotesApp \
+python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1.0.0 \
+    --github-repo "$REPO" --gitee-repo "$REPO" \
     --sign-key keys/update_private.key
 ```
 
@@ -62,10 +65,10 @@ if manifest:
     updater.install()                      # 返回后主程序必须马上退出（sys.exit(0) / os._exit(0)）
 ```
 
-4. 打包并发布（产物默认在 `release/<source>/`：`NotesApp-1.0.0-win64.zip` 与已签名 `latest.json`）：
+4. 打包并发布（产物默认在 `release/<source>/`：`$APP_NAME-1.0.0-win64.zip` 与已签名 `latest.json`；工作流示例会自动从 `autoupdate.json` 读取应用名、exe 名与产物路径）：
 
 ```bash
-pyinstaller --noconfirm --onedir --name NotesApp main.py
+pyinstaller --noconfirm --onedir --name "$APP_NAME" main.py
 
 # 先构建各源产物并校验，不联网
 python tools/publish_release.py --version 1.0.0 --dry-run

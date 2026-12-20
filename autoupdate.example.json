@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "app": {
-    "name": "MyApp",
-    "exe": "MyApp.exe",
+    "name": "YourApp",
+    "exe": "YourApp.exe",
     "version": "1.0.0",
     "platform": "win64"
   },
   "paths": {
-    "dist": "dist/MyApp",
+    "dist": "dist/YourApp",
     "out": "release",
     "sign_key": "keys/update_private.key",
     "manifest_name": "latest.json"

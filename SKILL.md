@@ -19,16 +19,16 @@ description: 为 Windows Python/PyInstaller exe 接入无服务器自动在线�
 
 | 参数 | 说明 | 示例 |
 |---|---|---|
-| `--app` | 应用名，仅 `[A-Za-z0-9._-]`，1–64 位 | `NotesApp` |
-| `--exe` | 主 exe 文件名 | `NotesApp.exe` |
+| `--app` | 应用名，仅 `[A-Za-z0-9._-]`，1–64 位 | `YourApp` |
+| `--exe` | 主 exe 文件名 | `YourApp.exe` |
 | `--version` | 初始版本，SemVer | `1.0.0` |
-| `--github-repo` | GitHub 更新源 `owner/repo`（可只配置一个源） | `alice/NotesApp` |
-| `--gitee-repo` | Gitee 更新源 `owner/repo` | `alice/NotesApp` |
+| `--github-repo` | GitHub 更新源 `owner/repo`（可只配置一个源） | `alice/YourApp` |
+| `--gitee-repo` | Gitee 更新源 `owner/repo` | `alice/YourApp` |
 | `--branch` | 更新源默认分支（Gitee raw 清单使用） | `main` |
-| `--dist` | PyInstaller 产物目录/文件，默认 `dist/<app>` | `dist/NotesApp` |
+| `--dist` | PyInstaller 产物目录/文件，默认 `dist/<app>` | `dist/YourApp` |
 | `--sign-key` | Ed25519 私钥路径，生成客户端公钥并用于发布签名 | `keys/update_private.key` |
 
-至少提供一个更新源；不确定时先问清“发到哪里：GitHub / Gitee / 其它静态地址”。
+至少提供一个更新源；不确定时先问清“发到哪里：GitHub / Gitee / 其它静态地址”。下面的命令统一使用 `APP_NAME` / `REPO` 变量，按目标项目替换，不要把示例名写死到代码或配置模板里。
 
 ### 2. 生成密钥（私钥绝不进仓库、绝不打进客户端）
 
@@ -41,10 +41,12 @@ python tools/keygen.py --out keys/update_private.key
 **方式 A：克隆模板仓库后直接改造成新软件**
 
 ```bash
-git clone <模板仓库地址> NotesApp
-cd NotesApp
-python tools/init_project.py --app NotesApp --exe NotesApp.exe --version 1.0.0 \
-  --github-repo alice/NotesApp --gitee-repo alice/NotesApp \
+APP_NAME="YourApp"
+REPO="yourname/$APP_NAME"
+git clone <模板仓库地址> "$APP_NAME"
+cd "$APP_NAME"
+python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1.0.0 \
+  --github-repo "$REPO" --gitee-repo "$REPO" \
   --sign-key keys/update_private.key
 ```
 
@@ -54,8 +56,8 @@ python tools/init_project.py --app NotesApp --exe NotesApp.exe --version 1.0.0 \
 **方式 B：已有工程接入（把更新器与工具复制到目标工程）**
 
 ```bash
-python tools/init_project.py --target ../NotesApp --app NotesApp --exe NotesApp.exe \
-  --github-repo alice/NotesApp --sign-key ../NotesApp/keys/update_private.key
+python tools/init_project.py --target "../$APP_NAME" --app "$APP_NAME" --exe "$APP_NAME.exe" \
+  --github-repo "$REPO" --gitee-repo "$REPO" --sign-key "../$APP_NAME/keys/update_private.key"
 ```
 
 默认拒绝覆盖已存在的配置/工具，确认覆盖才加 `--force`；预览计划用 `--print-only`。
@@ -91,7 +93,7 @@ if manifest:
 
 ```bash
 # 1) 打包（或使用已有 PyInstaller 产物，放到 autoupdate.json 的 paths.dist）
-pyinstaller --noconfirm --onedir --name NotesApp main.py
+pyinstaller --noconfirm --onedir --name "$APP_NAME" main.py   # 或直接把已有产物放到 paths.dist；CI 示例会读取 autoupdate.json
 
 # 2) 先生成各源产物并校验，不联网
 python tools/publish_release.py --version 1.0.0 --notes "首个版本" --dry-run
