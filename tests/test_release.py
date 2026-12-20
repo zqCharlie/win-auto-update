@@ -23,6 +23,8 @@ class MakeReleaseTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="release-test-")
         self.tmp = Path(self._tmp.name)
+        self._old_cwd = os.getcwd()
+        os.chdir(self.tmp)  # 避免误读目标工程根目录的 autoupdate.json
         self.dist = self.tmp / "dist"
         self.dist.mkdir()
         (self.dist / "MyApp.exe").write_bytes(b"MZ" + b"\x00" * 100)
@@ -35,6 +37,7 @@ class MakeReleaseTests(unittest.TestCase):
         self.pub = au.ed25519_publickey(self.seed)
 
     def tearDown(self):
+        os.chdir(self._old_cwd)
         self._tmp.cleanup()
 
     def run_release(self, *extra, expect_fail=False):
@@ -123,15 +126,35 @@ class MakeReleaseTests(unittest.TestCase):
         self.run_release()
         old_dummy = self.out / "MyApp-0.9.0-win64.zip"
         old_dummy.write_bytes(b"old")
-        # 1.1.0 < 1.2.0：拒绝回退
+        # 同版本重发默认拒绝，--republish 显式允许
+        _, msg, _ = self.run_release(expect_fail=True)
+        self.assertIn("同版本", msg)
+        rc, _, _ = self.run_release("--republish")
+        self.assertEqual(rc, 0)
+        # 1.1.0 < 1.2.0：默认拒绝回退；--force 已弃用为同版本重发语义，不能绕过降级
         _, msg, _ = self.run_release("--version", "1.1.0", expect_fail=True)
         self.assertIn("拒绝版本回退", msg)
-        # --force 允许，并清理旧 zip
-        rc, _, _ = self.run_release("--version", "1.1.0", "--force")
+        _, msg, _ = self.run_release("--version", "1.1.0", "--force", expect_fail=True)
+        self.assertIn("拒绝版本回退", msg)
+        # 只有显式 --allow-downgrade 才允许，并清理旧 zip
+        rc, _, out = self.run_release("--version", "1.1.0", "--allow-downgrade")
         self.assertEqual(rc, 0)
+        self.assertIn("显式允许版本回退", out)
         zips = sorted(p.name for p in self.out.glob("MyApp-*.zip"))
         self.assertEqual(zips, ["MyApp-1.1.0-win64.zip"])
         self.assertFalse(old_dummy.exists())
+
+    def test_key_id_option_removed_and_key_id_is_fingerprint(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            make_release.main([
+                "--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist),
+                "--out", str(self.out), "--sign-key", str(self.keyfile),
+                "--key-id", "deadbeefdeadbeef",
+            ])
+        rc, _, _ = self.run_release("--sign-key", str(self.keyfile))
+        self.assertEqual(rc, 0)
+        manifest = json.loads((self.out / "latest.json").read_text("utf-8"))
+        self.assertEqual(manifest["key_id"], au.public_key_id(self.pub))
 
     def test_exclusions_and_warning(self):
         (self.dist / "MyApp.pdb").write_bytes(b"pdb")

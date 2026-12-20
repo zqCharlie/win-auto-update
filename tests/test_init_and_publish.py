@@ -1,6 +1,9 @@
 """可复用模板链路测试：init_project -> make_release 配置默认值 -> publish_release dry-run。"""
+import base64
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import secrets
@@ -8,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _ROOT = Path(__file__).resolve().parents[1]
 for _p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
@@ -60,6 +64,7 @@ class InitProjectReuseTests(unittest.TestCase):
             "tools/self_test.py", "examples/main_with_autoupdate.py",
             "examples/workflows/publish-release.yml", "tests/test_updater.py",
             "tests/test_ed25519.py", "tests/test_release.py", "tests/test_windows_bat_smoke.py",
+            "tests/test_init_and_publish.py",
             "autoupdate.json", "autoupdate_config.py", "AUTOUPDATE.md",
             ".gitignore", ".autoupdate-template.json",
         ):
@@ -330,6 +335,155 @@ class InitProjectReuseTests(unittest.TestCase):
             tools_updater.read_bytes(),
             (init_project._ROOT / "tools" / "publish_release.py").read_bytes(),
         )
+
+    def test_upgrade_force_preserves_local_and_keeps_template_baseline(self):
+        self.assertEqual(self._init(), 0)
+        updater = self.target / "updater" / "app_updater.py"
+        original_template = (init_project._ROOT / "updater" / "app_updater.py").read_bytes()
+        updater.write_text("# local modification\n", "utf-8")
+        self.assertEqual(init_project.main(["--target", str(self.target), "--upgrade", "--force"]), 0)
+        self.assertEqual(updater.read_text("utf-8"), "# local modification\n")
+        meta = json.loads((self.target / ".autoupdate-template.json").read_text("utf-8"))
+        self.assertEqual(meta["files"]["updater/app_updater.py"], hashlib.sha256(original_template).hexdigest())
+        self.assertNotEqual(meta["files"]["updater/app_updater.py"], hashlib.sha256(updater.read_bytes()).hexdigest())
+
+        # 模拟上游再次修改 app_updater.py：本地保留的文件仍应被判为冲突且不被 --force 覆盖
+        fake_root = self.tmp / "fake_template"
+        for rel in init_project._copy_plan(True):
+            src = init_project._ROOT / rel
+            dst = fake_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        upstream = b"# upstream next version\n"
+        (fake_root / "updater" / "app_updater.py").write_bytes(upstream)
+        with mock.patch.object(init_project, "_ROOT", fake_root):
+            with self.assertRaises(SystemExit):
+                init_project.main(["--target", str(self.target), "--upgrade"])
+            self.assertEqual(init_project.main(["--target", str(self.target), "--upgrade", "--force"]), 0)
+            self.assertEqual(updater.read_text("utf-8"), "# local modification\n")
+            meta = json.loads((self.target / ".autoupdate-template.json").read_text("utf-8"))
+            self.assertEqual(meta["files"]["updater/app_updater.py"], hashlib.sha256(upstream).hexdigest())
+            # 明确选择 --overwrite-local 时才覆盖本地修改
+            self.assertEqual(
+                init_project.main(["--target", str(self.target), "--upgrade", "--overwrite-local"]), 0
+            )
+            self.assertEqual(updater.read_bytes(), upstream)
+
+    def test_upgrade_no_tests_project_does_not_add_tests(self):
+        self.assertEqual(self._init("--no-tests"), 0)
+        self.assertFalse((self.target / "tests").exists())
+        self.assertFalse((self.target / "examples").exists())
+        self.assertFalse((self.target / "tools" / "self_test.py").exists())
+        self.assertEqual(init_project.main(["--target", str(self.target), "--upgrade"]), 0)
+        self.assertFalse((self.target / "tests").exists())
+        self.assertFalse((self.target / "examples").exists())
+        self.assertFalse((self.target / "tools" / "self_test.py").exists())
+        meta = json.loads((self.target / ".autoupdate-template.json").read_text("utf-8"))
+        self.assertFalse(any(k.startswith("tests/") for k in meta["files"]))
+
+    def test_config_prefix_final_hint_includes_config(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(self._init("--config-prefix", "beta"), 0)
+        out = buf.getvalue()
+        self.assertIn("publish_release.py --config autoupdate-beta.json", out)
+        self.assertIn("--config autoupdate-beta.json", out.split("3)")[1])
+
+    def test_dry_run_then_publish_same_out_dir_succeeds(self):
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.0.0")
+        cfg = str(self.target / "autoupdate.json")
+        self.assertEqual(publish_release.main([
+            "--config", cfg, "--version", "1.0.0", "--dry-run",
+        ]), 0)
+        calls = []
+        saved = {k: os.environ.get(k) for k in ("GITHUB_TOKEN", "GH_TOKEN", "GITEE_TOKEN")}
+        os.environ["GITHUB_TOKEN"] = "gh-token"
+        os.environ["GITEE_TOKEN"] = "gitee-token"
+        old = (publish_release.publish_github, publish_release.publish_gitee,
+               publish_release._verify_github_release, publish_release._verify_gitee_manifest)
+        publish_release.publish_github = lambda *a, **k: calls.append("publish_github")
+        publish_release.publish_gitee = lambda *a, **k: calls.append("publish_gitee")
+        publish_release._verify_github_release = lambda *a, **k: calls.append("verify_github")
+        publish_release._verify_gitee_manifest = lambda *a, **k: calls.append("verify_gitee")
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = publish_release.main(["--config", cfg, "--version", "1.0.0"])
+            self.assertEqual(rc, 0)
+            self.assertIn("自动按同版本重发", buf.getvalue())
+            self.assertEqual(calls, ["publish_github", "verify_github", "publish_gitee", "verify_gitee"])
+            # 发布更低版本仍被默认拒绝（即使加 --force，也不能静默降级）
+            self.assertEqual(bump_version.main(["0.9.0", "--config", cfg]), 0)
+            self._make_dist("0.9.0")
+            with self.assertRaises(SystemExit):
+                publish_release.main(["--config", cfg, "--version", "0.9.0", "--source", "github", "--dry-run"])
+            with self.assertRaises(SystemExit):
+                publish_release.main(["--config", cfg, "--version", "0.9.0", "--source", "github",
+                                      "--force", "--dry-run"])
+        finally:
+            (publish_release.publish_github, publish_release.publish_gitee,
+             publish_release._verify_github_release, publish_release._verify_gitee_manifest) = old
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_verify_github_release_allows_prerelease_and_checks_assets(self):
+        manifest = self.tmp / "latest-beta.json"
+        manifest.write_text('{"version":"1.1.0-beta.1"}', "utf-8")
+        zip_path = self.tmp / "App-1.1.0-beta.1-win64.zip"
+        zip_path.write_bytes(b"PK zip")
+        calls = []
+
+        def fake_http(method, url, **kw):
+            calls.append(url)
+            if "api.github.com/repos/alice/App/releases/tags/v1.1.0-beta.1" in url:
+                body = {"id": 1, "prerelease": True, "draft": False, "assets": [
+                    {"name": manifest.name, "size": manifest.stat().st_size},
+                    {"name": zip_path.name, "size": zip_path.stat().st_size},
+                ]}
+                return 200, json.dumps(body).encode()
+            return 404, b"{}"
+
+        old = publish_release._http_request
+        publish_release._http_request = fake_http
+        try:
+            publish_release._verify_github_release("alice/App", "v1.1.0-beta.1", manifest, zip_path, "tok")
+            body = {"id": 1, "prerelease": True, "assets": [{"name": manifest.name, "size": 1}]}
+            publish_release._http_request = lambda *a, **k: (200, json.dumps(body).encode())
+            with self.assertRaises(SystemExit):
+                publish_release._verify_github_release("alice/App", "v1.1.0-beta.1", manifest, zip_path, "tok")
+        finally:
+            publish_release._http_request = old
+        self.assertTrue(any("releases/tags/v1.1.0-beta.1" in u for u in calls))
+        self.assertFalse(any("releases/latest" in u for u in calls))
+
+    def test_verify_gitee_manifest_uses_api_contents_not_raw(self):
+        manifest = self.tmp / "latest.json"
+        manifest.write_text('{"version":"1.1.0"}', "utf-8")
+        calls = []
+
+        def fake_http(method, url, **kw):
+            calls.append((method, url))
+            if "/contents/update%2Flatest.json" in url:
+                return 200, json.dumps({"content": base64.b64encode(manifest.read_bytes()).decode()}).encode()
+            return 404, b"{}"
+
+        old = publish_release._http_request
+        publish_release._http_request = fake_http
+        try:
+            publish_release._verify_gitee_manifest("alice/App", "main", "update/latest.json", manifest, "tok")
+            bad = self.tmp / "other.json"
+            bad.write_text('{"version":"0.0.1"}', "utf-8")
+            with self.assertRaises(SystemExit):
+                publish_release._verify_gitee_manifest("alice/App", "main", "update/latest.json", bad, "tok")
+        finally:
+            publish_release._http_request = old
+        self.assertTrue(calls)
+        self.assertTrue(all("gitee.com/api/v5" in u and "/raw/" not in u for _, u in calls))
+        self.assertTrue(all("ref=main" in u for _, u in calls))
 
     def test_github_release_republish_handles_204_asset_delete(self):
         calls = []

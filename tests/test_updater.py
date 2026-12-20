@@ -155,9 +155,11 @@ class ManifestAndSignatureTests(UpdaterTestBase):
         self.assertNotIn("last_check", state)
         n0 = len(self.logs)
         self.assertIsNone(u.check())
-        self.assertEqual(len(self.logs), n0)
-        self.assertIsNone(u.check(force=True))
         self.assertGreater(len(self.logs), n0)
+        self.assertTrue(any("已跳过" in s and "failure_backoff" in s for s in self.logs[n0:]), self.logs)
+        n1 = len(self.logs)
+        self.assertIsNone(u.check(force=True))
+        self.assertGreater(len(self.logs), n1)
 
     def test_last_install_loop_guard_blocks_same_version(self):
         self.write_manifest(self.build_release(version="1.2.0")[0])
@@ -170,6 +172,33 @@ class ManifestAndSignatureTests(UpdaterTestBase):
         self.assertEqual(state["last_install"]["to"], "1.2.0")
         self.assertIsNone(u.check(force=True))
         self.assertTrue(any("已停止自动更新" in s for s in self.logs), self.logs)
+
+    def test_last_install_cleared_when_current_version_reached_target(self):
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        u = self.make_updater()
+        u.current_version = "1.2.0"
+        u._version_tuple = au.parse_version("1.2.0")
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.state_file.write_text(json.dumps({"last_install": {"from": "1.0.0", "to": "1.2.0", "at": 1}}), "utf-8")
+        self.assertIsNone(u.check(force=True))
+        state = json.loads(u.state_file.read_text("utf-8"))
+        self.assertNotIn("last_install", state)
+
+    def test_windows_drive_and_unc_manifest_sources(self):
+        for url in (r"C:\Updates\NotesApp\latest.json", "D:/Updates/latest.json",
+                    r"\\server\share\latest.json", "file:///C:/Updates/latest.json"):
+            with self.subTest(url=url):
+                u = AutoUpdater(
+                    "MyApp", "1.0.0", exe_name="MyApp.exe", manifest_urls=[url],
+                    allow_local_sources=True, trusted_keys={KID: PUB.hex()},
+                )
+                self.assertIn(url, u.manifest_urls)
+                with self.assertRaises(ValueError) as cm:
+                    AutoUpdater(
+                        "MyApp", "1.0.0", exe_name="MyApp.exe", manifest_urls=[url],
+                        allow_local_sources=False, trusted_keys={KID: PUB.hex()},
+                    )
+                self.assertIn("不允许本地/文件更新源", str(cm.exception))
 
     def test_unknown_key_id_rejected(self):
         m = sign(self.build_release(signed=False)[0], OTHER_SEED)
@@ -580,7 +609,15 @@ class InstallAndLockTests(UpdaterTestBase):
         with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True):
             with self.assertRaises(UpdateError) as cm:
                 u.install(outside)
-        self.assertIn("工作目录内", str(cm.exception))
+        self.assertIn("staging", str(cm.exception))
+        # work_dir 根、backup、download 不得作为 staging（否则会被 robocopy /PURGE 进安装目录）
+        for bad in (u.work_dir, u.work_dir / "backup", u.work_dir / "download"):
+            bad.mkdir(parents=True, exist_ok=True)
+            (bad / "MyApp.exe").write_bytes(b"bad")
+            with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True):
+                with self.assertRaises(UpdateError) as cm2:
+                    u.install(bad)
+            self.assertIn("staging", str(cm2.exception))
 
     def test_install_preserves_previous_result_and_backup_and_uses_current_version(self):
         u, staging = self.prepare_install()
