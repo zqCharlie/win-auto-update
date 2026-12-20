@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# PyInstaller / 发布产物（由 tools/make_release.py 生成，不入库）
+build/
+dist/
+*.spec
+release/
+release_gitee/
+
+# 虚拟环境与编辑器
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
