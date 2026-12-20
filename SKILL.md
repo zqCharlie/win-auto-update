@@ -1,0 +1,132 @@
+---
+name: win-auto-update
+description: 为 Windows Python/PyInstaller exe 接入无服务器自动在线更新（GitHub Release / Gitee Release / 静态源，Ed25519 签名 manifest）。当用户说“给这个 exe/桌面软件加自动更新”“克隆 win-auto-update 模板”“接入 GitHub/Gitee 更新源”“发版并生成 latest.json”时使用。
+---
+
+# win-auto-update 项目技能
+
+把本仓库当作**可复用模板**，不要直接在当前仓库里写业务参数。每个新软件都通过 `tools/init_project.py` 生成自己的 `autoupdate.json`、`autoupdate_config.py`、`AUTOUPDATE.md`，再用 `tools/publish_release.py` 发布到自己的更新源。
+
+## 何时使用
+
+- Windows 桌面软件（Python + PyInstaller 打包 exe）需要检查更新、验签、下载、退出替换、失败回滚与重启。
+- 更新包和 `latest.json` 只能放在 GitHub Releases / Gitee Releases / OSS/COS/静态站点，没有自建更新服务器。
+- 已有工程想接入更新器，或克隆模板仓库改造成自己的项目。
+
+## 执行流程（按顺序）
+
+### 1. 收集参数
+
+| 参数 | 说明 | 示例 |
+|---|---|---|
+| `--app` | 应用名，仅 `[A-Za-z0-9._-]`，1–64 位 | `NotesApp` |
+| `--exe` | 主 exe 文件名 | `NotesApp.exe` |
+| `--version` | 初始版本，SemVer | `1.0.0` |
+| `--github-repo` | GitHub 更新源 `owner/repo`（可只配置一个源） | `alice/NotesApp` |
+| `--gitee-repo` | Gitee 更新源 `owner/repo` | `alice/NotesApp` |
+| `--branch` | 更新源默认分支（Gitee raw 清单使用） | `main` |
+| `--dist` | PyInstaller 产物目录/文件，默认 `dist/<app>` | `dist/NotesApp` |
+| `--sign-key` | Ed25519 私钥路径，生成客户端公钥并用于发布签名 | `keys/update_private.key` |
+
+至少提供一个更新源；不确定时先问清“发到哪里：GitHub / Gitee / 其它静态地址”。
+
+### 2. 生成密钥（私钥绝不进仓库、绝不打进客户端）
+
+```bash
+python tools/keygen.py --out keys/update_private.key
+```
+
+### 3. 初始化项目配置
+
+**方式 A：克隆模板仓库后直接改造成新软件**
+
+```bash
+git clone <模板仓库地址> NotesApp
+cd NotesApp
+python tools/init_project.py --app NotesApp --exe NotesApp.exe --version 1.0.0 \
+  --github-repo alice/NotesApp --gitee-repo alice/NotesApp \
+  --sign-key keys/update_private.key
+```
+
+生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量）、`AUTOUPDATE.md`（接入说明）。
+`--sign-key` 存在时会自动读取私钥种子推导 `key_id` 和公钥并写入客户端配置。
+
+**方式 B：已有工程接入（把更新器与工具复制到目标工程）**
+
+```bash
+python tools/init_project.py --target ../NotesApp --app NotesApp --exe NotesApp.exe \
+  --github-repo alice/NotesApp --sign-key ../NotesApp/keys/update_private.key
+```
+
+默认拒绝覆盖已存在的配置/工具，确认覆盖才加 `--force`；预览计划用 `--print-only`。
+
+### 4. 接入客户端
+
+把 `updater/app_updater.py` 与 `autoupdate_config.py` 一起打进 exe，在主程序启动时（仅 `getattr(sys, "frozen", False)` 时启用替换）：
+
+```python
+from app_updater import AutoUpdater
+import autoupdate_config as cfg
+
+updater = AutoUpdater(
+    app_name=cfg.APP_NAME,
+    current_version=cfg.APP_VERSION,
+    exe_name=cfg.EXE_NAME,
+    manifest_urls=cfg.MANIFEST_URLS,
+    trusted_keys=cfg.TRUSTED_KEYS,
+    log=print,
+)
+result = updater.consume_update_result()  # 上次替换失败要提示用户
+updater.cleanup()
+manifest = updater.check()                # 多源并发探测，取最高版本，不抛异常
+if manifest:
+    updater.download()
+    updater.extract()
+    updater.install()                     # 返回后必须立刻 sys.exit(0) / os._exit(0)
+```
+
+线程安全 Tkinter 完整示例见 `examples/main_with_autoupdate.py`。
+
+### 5. 打包并发布
+
+```bash
+# 1) 打包（或使用已有 PyInstaller 产物，放到 autoupdate.json 的 paths.dist）
+pyinstaller --noconfirm --onedir --name NotesApp main.py
+
+# 2) 先生成各源产物并校验，不联网
+python tools/publish_release.py --version 1.0.0 --notes "首个版本" --dry-run
+
+# 3) 正式发布（Windows PowerShell 设置 $env:GITHUB_TOKEN / $env:GITEE_TOKEN）
+export GITHUB_TOKEN=...   # GitHub PAT，repo 权限
+export GITEE_TOKEN=...    # Gitee 私人令牌，projects/releases/contents 权限
+python tools/publish_release.py --version 1.0.0 --notes "首个版本"
+```
+
+产物在 `release/<source>/`：`<App>-<version>-<platform>.zip` 与已签名 `latest.json`。
+- GitHub 源：脚本创建/更新 `v<version>` Release，并替换上传 zip 与 manifest；`manifest_url` 为 `releases/latest/download/latest.json`。
+- Gitee 源：脚本创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；zip URL 用 `zip_url_base` 展开为绝对地址。若 Gitee 尚未自动创建 tag，先 `git tag v<version> && git push gitee v<version>`。
+- `--source github` / `--source gitee` 只发布单源；`--dry-run` 只构建不联网。
+
+发布后检查清单：
+- [ ] `release/<source>/<zip>` 存在，manifest `sha256`/`size`/`version` 正确且带 `signature`。
+- [ ] GitHub Release 附件包含 zip 与 `latest.json`；Gitee Release 含 zip、仓库 `update/latest.json` 已更新。
+- [ ] 客户端 `autoupdate_config.py` 的 `MANIFEST_URLS` 与 `TRUSTED_KEYS` 和配置一致。
+- [ ] 安装目录在用户可写位置（推荐 `%LOCALAPPDATA%\Programs\<App>`），用户数据不在安装目录内。
+
+## 硬性约束
+
+- 所有项目身份/路径/仓库/URL 写入 `autoupdate.json` 与 `autoupdate_config.py`，不要写死进 `updater/app_updater.py`。
+- `autoupdate.json` 可提交；`keys/`、`*.key`、真实 token 绝不提交。发布到外部用户前给 exe 做 Authenticode 签名，并通过 `exe_verifier` 校验。
+- 远程更新源只允许 HTTPS；`http`/本地路径需显式开启不安全选项且仅限本地测试。
+- Gitee 社区版单个附件 ≤ 100MB；超出请改用静态源/Release 分卷或 GitHub。
+- 正式发布必须签名；`allow_unsigned=True` 只用于测试。
+- 用户确认参数前不要擅自覆盖已有 `autoupdate.json` / 工具文件；`--force` 只在明确同意后使用。
+
+## 参考文件
+
+- `docs/复用指南.md`：初始化参数、配置 schema、发布脚本、CI、故障排查。
+- `examples/main_with_autoupdate.py`：Tkinter 接入示例。
+- `examples/workflows/publish-release.yml`：GitHub Actions 自动构建发布示例。
+- `autoupdate.example.json`：配置模板。
+- `docs/技术方案.md`：更新器架构、安全模型、API 细节。
+- `tools/make_release.py`：单源构建（支持 `--config` 读取默认值）。

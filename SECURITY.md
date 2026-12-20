@@ -6,11 +6,12 @@
 
 | 版本 | 支持状态 |
 |---|---|
-| 1.2.1 | 支持（当前版本，安全修复优先回合） |
-| 1.2.0 | 建议升级到 1.2.1（修复结果提前消费、锁泄漏、等待超时误覆盖等） |
-| ≤ 1.1.x | 不再支持；无 manifest 签名、无输入校验与失败回滚，请升级到 1.2.1 |
+| 1.3.0 | 支持（当前版本；复用工具链 `init_project` / `publish_release`，客户端安全模型同 1.2.1） |
+| 1.2.1 | 支持（客户端安全修复同 1.3.0；建议升级到 1.3.0 使用可复用初始化与多源发布） |
+| 1.2.0 | 建议升级到 1.3.0（修复结果提前消费、锁泄漏、等待超时误覆盖等） |
+| ≤ 1.1.x | 不再支持；无 manifest 签名、无输入校验与失败回滚，请升级到 1.3.0 |
 
-## 安全模型（1.2.1 起）
+## 安全模型（1.2.1 起；1.3.0 延续）
 
 - **信任根在客户端**：客户端内置 `trusted_keys`（Ed25519 公钥映射），`check()` 先验签再比较版本；manifest 任一字段被改、签名缺失、`key_id` 未知都会拒绝该源。
 - **传输**：远程更新源默认只允许 `https`；HTTP 重定向逐跳校验并拒绝 https→http 降级，请求使用 `Accept-Encoding: identity`；`http`、`file://`、UNC、本地盘符必须显式开启 `allow_insecure_http` / `allow_local_sources`，仅用于本地自测或内网。
@@ -22,7 +23,8 @@
 
 ## 仍需你自行负责的部分
 
-- 私钥（`tools/keygen.py` 生成的 64 位十六进制种子）必须离线保存或放入 CI Secret，**不能提交进仓库或打进客户端**；泄露后立即用新密钥重新签发 manifest，并通过客户端 `trusted_keys` 轮换。
+- 私钥（`tools/keygen.py` 生成的 64 位十六进制种子）必须离线保存或放入 CI Secret，**不能提交进仓库或打进客户端**；`init_project.py` 只读取私钥推导公钥，生成物不含私钥；`publish_release.py` 正式发布要求私钥存在并拒绝未签名发布。泄露后立即用新密钥重新签发 manifest，并通过客户端 `trusted_keys` 轮换。
+- `GITHUB_TOKEN` / `GITEE_TOKEN` 只放本地环境变量或 CI Secret；它们用于向更新源写 Release/文件，权限按最小范围授予，不得写入 `autoupdate.json` 或客户端配置。
 - 客户端 exe 的代码签名（Authenticode）需在 CI/发布流程里完成，可通过 `AutoUpdater(..., exe_verifier=...)` 在解压后校验签名者指纹。未做 Authenticode 签名时，SmartScreen/杀毒软件可能拦截。
 - 托管平台账号请开启 2FA、分支保护与 tag 保护；Gitee 镜像使用独立 deploy key（只写该仓库）。
 

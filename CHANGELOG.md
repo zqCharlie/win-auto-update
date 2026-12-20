@@ -2,6 +2,32 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.3.0] - 2026-12-20
+
+将仓库从“带示例参数的项目”改造成**可复用模板 / 项目技能**：新软件通过初始化工具生成自己的配置与更新源，不再手改或写死当前仓库参数。
+
+### 新增
+- **`tools/init_project.py`**：支持克隆模板后在根目录初始化，或用 `--target` 给已有工程复制接入（`updater/app_updater.py`、`tools/*`）；生成 `autoupdate.json`（应用名/exe/版本/路径/多源）、`autoupdate_config.py`（`APP_NAME` / `EXE_NAME` / `APP_VERSION` / `MANIFEST_URLS` / `TRUSTED_KEYS`）与 `AUTOUPDATE.md`。支持 `--app/--exe/--version/--platform/--github-repo/--gitee-repo/--branch/--manifest-name/--dist/--out/--sign-key/--force/--print-only`；提供 `--sign-key` 时自动读取 Ed25519 种子推导 `key_id` 与公钥；冲突文件默认拒绝覆盖。
+- **`tools/publish_release.py`**：按 `autoupdate.json` 的 `sources` 逐源构建到 `release/<source>/` 并发布：
+  - `github-release`：用 `GITHUB_TOKEN`/`GH_TOKEN` 创建/更新 `v<version>` Release，删除同名旧附件后上传 zip 与 `latest.json`；
+  - `gitee-release`：用 `GITEE_TOKEN` 创建发行版、multipart 上传 zip 附件，并把 manifest 提交到 `manifest_path`（`update/latest.json`，存在带 `sha` 用 PUT，内容相同跳过）；
+  - `static`：只构建产物并提示手动上传；支持 `--source` 过滤、`--dry-run`（不联网/不需要 token）、正式发布强制要求签名私钥。
+- **`autoupdate.example.json`**：`autoupdate.json` 配置模板。
+- **`SKILL.md`**：项目技能说明，给 AI 助手/新项目按步骤复用（收集参数→密钥→初始化→客户端接入→dry-run→发布→校验清单）。
+- **`docs/复用指南.md`**：两种接入方式、初始化参数表、配置 schema、发布脚本、CI 示例、常见调整与故障排查。
+- **`examples/workflows/publish-release.yml`**：GitHub Actions 构建 Windows exe 并多源发布示例（`workflow_dispatch` 输入版本/说明，需 `GITEE_TOKEN` secret）。
+- **`tests/test_init_and_publish.py`**：覆盖初始化生成/冲突保护/`--print-only`、`make_release --config` 默认值与签名、`publish_release` 多源 dry-run、单源过滤、缺 token、GitHub/Gitee HTTP 流程（模拟传输）。
+
+### 变更
+- **`tools/make_release.py`**：新增 `--config`（缺省时当前目录存在 `autoupdate.json` 自动读取）；`--app/--version/--src/--exe/--out/--platform/--manifest-name/--notes/--sign-key` 均可由配置提供默认值，相对路径按配置所在目录解析；兼容原有显式参数调用。
+- **`examples/main_with_autoupdate.py`**：优先读取 `autoupdate_config.py`，未初始化时才回退到占位符；不再固定旧版本号。
+- **`updater/app_updater.py`**：仅版本号更新为 `1.3.0`，更新器安全模型与 API 未变。
+- README、`docs/技术方案.md`、`SECURITY.md`、`pyproject.toml` 同步 v1.3.0 模板/技能定位、目录结构与验收项。
+
+### 升级说明
+- 已有 1.2.x 接入方无需修改客户端代码或重签 manifest；需要时可换用 `init_project.py` 生成配置，或用 `publish_release.py` 简化多源发布。
+- 新项目：`keygen.py` → `init_project.py` → 接入 `autoupdate_config.py` → PyInstaller → `publish_release.py --dry-run` → 设置 token 正式发布。
+
 ## [1.2.1] - 2026-12-20
 
 按《win-auto-update-二次复查报告》完成 R-1～R-10 整改，重点修复结果提前消费、实例锁泄漏、等待超时误覆盖与发布落盘顺序。

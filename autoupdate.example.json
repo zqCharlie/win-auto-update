@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "app": {
+    "name": "MyApp",
+    "exe": "MyApp.exe",
+    "version": "1.0.0",
+    "platform": "win64"
+  },
+  "paths": {
+    "dist": "dist/MyApp",
+    "out": "release",
+    "sign_key": "keys/update_private.key",
+    "manifest_name": "latest.json"
+  },
+  "release": {
+    "notes": ""
+  },
+  "sources": [
+    {
+      "name": "github",
+      "type": "github-release",
+      "repo": "<owner>/<repo>",
+      "branch": "main",
+      "tag_prefix": "v",
+      "manifest_url": "https://github.com/<owner>/<repo>/releases/latest/download/latest.json"
+    },
+    {
+      "name": "gitee",
+      "type": "gitee-release",
+      "repo": "<owner>/<repo>",
+      "branch": "main",
+      "tag_prefix": "v",
+      "manifest_url": "https://gitee.com/<owner>/<repo>/raw/main/update/latest.json",
+      "zip_url_base": "https://gitee.com/<owner>/<repo>/releases/download/{tag}",
+      "manifest_path": "update/latest.json"
+    }
+  ]
+}
