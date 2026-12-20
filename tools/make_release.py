@@ -1,37 +1,63 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 PyInstaller 的产物打成更新 zip，并生成 latest.json（配合 app_updater.py 使用）。
+"""把 PyInstaller 的产物打成更新 zip，并生成 latest.json（配合 updater/app_updater.py 使用）。
 
-用法（在 Windows 上执行，输出在 release/ 目录）：
+用法（在 Windows / CI 上执行）：
   # onefile：--src 是单个 exe
-  python make_release.py --app MyApp --version 1.2.0 --src dist/MyApp.exe --notes "修复若干问题"
+  python tools/make_release.py --app MyApp --version 1.2.0 --src dist/MyApp.exe --notes "修复若干问题" \
+      --sign-key keys/update_private.key
 
   # onedir：--src 是产物目录（目录里要有 exe）
-  python make_release.py --app MyApp --version 1.2.0 --src dist/MyApp --exe MyApp.exe --notes "修复若干问题"
+  python tools/make_release.py --app MyApp --version 1.2.0 --src dist/MyApp --exe MyApp.exe \
+      --notes "修复若干问题" --sign-key keys/update_private.key
 
-  # 强制更新：低于 min_version 的旧客户端会被标记为 mandatory
-  python make_release.py --app MyApp --version 2.0.0 --src dist/MyApp --min-version 1.5.0
+  # Gitee 版 manifest：绝对 url，提交到 Gitee 仓库的 update/latest.json
+  python tools/make_release.py --app MyApp --version 1.2.0 --src dist/MyApp \
+      --out release_gitee --url-base https://gitee.com/<owner>/<repo>/releases/download/v1.2.0 \
+      --sign-key keys/update_private.key
 
-  # 多数据源（Gitee 主源 + GitHub 备源）：
-  #   GitHub 版 manifest 用相对 url（zip 和 latest.json 放同一个 Release）
-  python make_release.py --app MyApp --version 1.2.0 --src dist/MyApp --out release
-  #   Gitee 版 manifest 用绝对 url（指向 Gitee 发行版附件），提交到 Gitee 仓库的 update/latest.json
-  python make_release.py --app MyApp --version 1.2.0 --src dist/MyApp --out release_gitee ^
-      --url-base https://gitee.com/<gitee-user>/<repo>/releases/download/v1.2.0
-
-产物：
-  release/MyApp-1.2.0-win64.zip   上传到托管平台（GitHub/Gitee Release、OSS、共享盘……）
-  release/latest.json             manifest（默认名 latest.json，可用 --manifest-name 改）；
-                                  url 默认是相对地址（zip 和 json 放一起即可），
-                                  指定 --url-base 后变成 <url-base>/<zip 文件名> 的绝对地址
+安全说明：
+  - --sign-key 指向 Ed25519 私钥种子（64 位十六进制，可由 tools/keygen.py 生成）；
+    签名覆盖除 signature/key_id/source 外的全部 manifest 字段。
+  - 不传 --sign-key 会生成未签名 manifest（仅限本地测试，客户端默认拒绝）。
+  - 严格校验版本号 / app / exe；输出目录事务化（旧产物清理、版本回退保护）；成品 zip 回读校验。
 """
+from __future__ import annotations
+
 import argparse
+import fnmatch
 import hashlib
 import json
+import re
+import shutil
+import stat
 import sys
+import tempfile
+import urllib.parse
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "updater") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "updater"))
+from app_updater import (  # noqa: E402
+    VERSION_RE,
+    canonical_manifest_bytes,
+    ed25519_publickey,
+    ed25519_sign,
+    parse_version,
+    public_key_id,
+)
+
+GITEE_MAX_FILE_BYTES = 100 * 1024 * 1024  # Gitee 社区版单附件 100MB
+_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PLATFORM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_EXE_RE = re.compile(r'^[^\\/:*?"<>|\x00-\x1f]+\.exe$', re.IGNORECASE)
+_EXCLUDE_DIRS = {"__pycache__", ".git", ".idea", ".vscode"}
+_EXCLUDE_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+_EXCLUDE_SUFFIXES = {".pdb", ".log", ".tmp", ".pyc", ".pyo"}
+_WARN_SUFFIXES = {".json", ".ini", ".yaml", ".yml", ".db", ".sqlite", ".cfg", ".conf", ".toml"}
 
 
 def sha256_of(path: Path) -> str:
@@ -42,16 +68,58 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
-def make_zip(src: Path, dst: Path) -> None:
-    """zip 内保持 exe 在根层级（客户端解压后直接在 staging 根目录找 exe）。"""
+def _normalize_version(value: str, label: str = "--version") -> str:
+    text = str(value or "").strip().lstrip("vV")
+    if not text or not VERSION_RE.match(text):
+        raise SystemExit(f"非法的 {label}: {value!r}（需要形如 1.2.0 或 1.2.0-beta.1）")
+    return text
+
+
+def _validate_name(value: str, regex: re.Pattern, label: str) -> str:
+    text = str(value or "").strip()
+    if not regex.match(text):
+        raise SystemExit(f"非法的 {label}: {value!r}")
+    return text
+
+
+def _should_exclude(rel: Path, patterns: list) -> bool:
+    parts = rel.parts
+    if any(p in _EXCLUDE_DIRS for p in parts):
+        return True
+    if rel.name in _EXCLUDE_NAMES:
+        return True
+    if rel.suffix.lower() in _EXCLUDE_SUFFIXES:
+        return True
+    posix = rel.as_posix()
+    for pat in patterns:
+        if fnmatch.fnmatch(posix, pat) or fnmatch.fnmatch(rel.name, pat):
+            return True
+    return False
+
+
+def make_zip(src: Path, dst: Path, patterns: list | None = None) -> list:
+    """zip 内保持 exe 在根层级；返回写入的相对路径列表。"""
+    patterns = patterns or []
     dst.parent.mkdir(parents=True, exist_ok=True)
+    names = []
+    warned = set()
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         if src.is_file():
             zf.write(src, src.name)
+            names.append(src.name)
         else:
             for p in sorted(src.rglob("*")):
-                if p.is_file():
-                    zf.write(p, p.relative_to(src).as_posix())
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(src)
+                if _should_exclude(rel, patterns):
+                    continue
+                if p.suffix.lower() in _WARN_SUFFIXES and p.suffix.lower() not in warned:
+                    warned.add(p.suffix.lower())
+                    print(f"[warn] 更新包内包含疑似配置/数据文件: {rel.as_posix()}，请确认用户数据未放在安装目录")
+                zf.write(p, rel.as_posix())
+                names.append(rel.as_posix())
+    return names
 
 
 def guess_exe(src: Path) -> str:
@@ -63,44 +131,65 @@ def guess_exe(src: Path) -> str:
     raise SystemExit(f"无法自动确定 exe：目录 {src} 下找到 {exes or '0 个 exe'}，请用 --exe 指定")
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="打包更新 zip 并生成 latest.json")
-    ap.add_argument("--app", required=True, help="应用名（用于 zip 文件名）")
-    ap.add_argument("--version", required=True, help="新版本号，如 1.2.0（不要带 v）")
-    ap.add_argument("--src", required=True, type=Path, help="PyInstaller 产物：单个 exe 或 onedir 目录")
-    ap.add_argument("--exe", default=None, help="安装目录内的 exe 文件名；自动推断失败时指定")
-    ap.add_argument("--out", default="release", type=Path, help="输出目录（默认 release）")
-    ap.add_argument("--platform", default="win64", help="写进 zip 文件名的平台标识（默认 win64）")
-    ap.add_argument("--notes", default="", help="更新说明（展示给用户，可含换行）")
-    ap.add_argument("--mandatory", action="store_true", help="标记为强制更新")
-    ap.add_argument("--min-version", default=None, help="低于该版本的客户端一律强制更新，如 1.5.0")
-    ap.add_argument("--url-base", default=None,
-                    help="zip 的下载目录前缀；给出后 manifest 的 url 写成绝对地址 前缀/zip文件名。"
-                         "Gitee 用 https://gitee.com/<owner>/<repo>/releases/download/<tag>；不给出则用相对地址")
-    ap.add_argument("--manifest-name", default="latest.json", help="manifest 文件名（默认 latest.json）")
-    args = ap.parse_args()
+def verify_zip(zip_path: Path, exe_name: str, expected_names: list) -> None:
+    """成品回读校验：根层级有 exe、无非法路径/符号链接、条目与写入清单一致。"""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            infos = zf.infolist()
+            names = [i.filename.replace("\\", "/") for i in infos]
+            if len(names) != len(set(names)):
+                raise SystemExit("成品 zip 校验失败：存在重复条目")
+            total = 0
+            for info in infos:
+                name = info.filename.replace("\\", "/")
+                if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in name.split("/"):
+                    raise SystemExit(f"成品 zip 校验失败：非法路径 {info.filename}")
+                if info.flag_bits & 0x1:
+                    raise SystemExit(f"成品 zip 校验失败：加密条目 {info.filename}")
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if mode and stat.S_ISLNK(mode):
+                    raise SystemExit(f"成品 zip 校验失败：符号链接 {info.filename}")
+                total += info.file_size
+            if exe_name not in names:
+                raise SystemExit(f"成品 zip 校验失败：根层级缺少 {exe_name}")
+            if sorted(names) != sorted(expected_names):
+                raise SystemExit("成品 zip 校验失败：条目清单与写入内容不一致")
+            bad = zf.testzip()
+            if bad is not None:
+                raise SystemExit(f"成品 zip 校验失败：损坏条目 {bad}")
+    except zipfile.BadZipFile as exc:
+        raise SystemExit(f"成品 zip 校验失败：{exc}") from exc
 
-    src: Path = args.src
-    if not src.exists():
-        raise SystemExit(f"找不到 --src: {src}")
 
-    version = args.version.strip().lstrip("vV")
-    exe_name = args.exe or guess_exe(src)
-    if src.is_dir() and not (src / exe_name).is_file():
-        raise SystemExit(f"目录 {src} 下没有 {exe_name}，请检查 --exe")
-    if src.is_file() and exe_name != src.name:
-        raise SystemExit(f"--src 是单文件 {src.name}，与 --exe {exe_name} 不一致")
+def _load_private_key(path: Path) -> bytes:
+    try:
+        text = path.read_text("utf-8").strip()
+    except OSError as exc:
+        raise SystemExit(f"无法读取签名私钥 {path}: {exc}") from exc
+    try:
+        seed = bytes.fromhex(text)
+    except ValueError as exc:
+        raise SystemExit("签名私钥格式错误：应为 64 位十六进制 Ed25519 种子（可用 tools/keygen.py 生成）") from exc
+    if len(seed) != 32:
+        raise SystemExit("签名私钥长度错误：Ed25519 种子必须是 32 字节（64 位十六进制）")
+    return seed
 
-    out: Path = args.out
-    zip_name = f"{args.app}-{version}-{args.platform}.zip"
-    zip_path = out / zip_name
-    make_zip(src, zip_path)
 
-    zip_url = f"{args.url_base.rstrip('/')}/{zip_name}" if args.url_base else zip_name
+def build_manifest(args, zip_path: Path, exe_name: str) -> dict:
+    zip_name = zip_path.name
+    url_base = args.url_base
+    if url_base:
+        sp = urllib.parse.urlsplit(url_base)
+        if sp.scheme.lower() not in ("http", "https") or not sp.netloc or sp.query or sp.fragment:
+            raise SystemExit("非法的 --url-base：必须是 http(s)://host/path，且不能带 query/fragment")
+        quoted = urllib.parse.quote(zip_name, safe="")
+        zip_url = f"{url_base.rstrip('/')}/{quoted}"
+    else:
+        zip_url = zip_name
 
     manifest = {
-        "version": version,
-        "url": zip_url,  # 默认相对地址：客户端相对「提供该 manifest 的源」解析；--url-base 时为绝对地址
+        "version": args._version,
+        "url": zip_url,
         "sha256": sha256_of(zip_path),
         "size": zip_path.stat().st_size,
         "exe": exe_name,
@@ -109,15 +198,132 @@ def main() -> int:
         "published_at": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
     }
     if args.min_version:
-        manifest["min_version"] = args.min_version.strip().lstrip("vV")
+        manifest["min_version"] = args._min_version
 
-    manifest_path = out / args.manifest_name
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.sign_key:
+        seed = _load_private_key(Path(args.sign_key))
+        pub = ed25519_publickey(seed)
+        kid = args.key_id or public_key_id(pub)
+        sig = ed25519_sign(seed, canonical_manifest_bytes(manifest))
+        manifest["signature"] = sig.hex()
+        manifest["key_id"] = kid
+    return manifest
 
-    print(f"[ok] {zip_path}  ({manifest['size'] / 1024 / 1024:.2f} MB)")
+
+def _existing_version(manifest_path: Path) -> str | None:
+    try:
+        data = json.loads(manifest_path.read_text("utf-8"))
+        v = data.get("version")
+        return str(v) if v else None
+    except Exception:
+        return None
+
+
+def _ensure_utf8_stdio() -> None:
+    """避免 Windows 非 UTF-8 控制台/CI 打印中文时 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def main(argv: list | None = None) -> int:
+    _ensure_utf8_stdio()
+    ap = argparse.ArgumentParser(description="打包更新 zip 并生成（可签名）latest.json")
+    ap.add_argument("--app", required=True, help="应用名（用于 zip 文件名，字母数字与 ._-）")
+    ap.add_argument("--version", required=True, help="新版本号，如 1.2.0 或 1.2.0-beta.1")
+    ap.add_argument("--src", required=True, type=Path, help="PyInstaller 产物：单个 exe 或 onedir 目录")
+    ap.add_argument("--exe", default=None, help="安装目录内的 exe 文件名；自动推断失败时指定")
+    ap.add_argument("--out", default="release", type=Path, help="输出目录（默认 release）")
+    ap.add_argument("--platform", default="win64", help="写进 zip 文件名的平台标识（默认 win64）")
+    ap.add_argument("--notes", default="", help="更新说明（展示给用户，可含换行）")
+    ap.add_argument("--mandatory", action="store_true", help="标记为强制更新")
+    ap.add_argument("--min-version", default=None, help="低于该版本的客户端一律强制更新，如 1.5.0")
+    ap.add_argument("--url-base", default=None, help="zip 下载目录前缀；给出后 manifest.url 为绝对地址")
+    ap.add_argument("--manifest-name", default="latest.json", help="manifest 文件名（默认 latest.json）")
+    ap.add_argument("--sign-key", default=None, help="Ed25519 私钥种子文件（64 位十六进制）")
+    ap.add_argument("--key-id", default=None, help="显式指定 key_id（默认取公钥指纹）")
+    ap.add_argument("--exclude", action="append", default=[], help="额外排除的 glob 模式（可多次指定）")
+    ap.add_argument("--force", action="store_true", help="允许覆盖同版本或更低版本的旧 manifest")
+    args = ap.parse_args(argv)
+
+    args._version = _normalize_version(args.version)
+    args._min_version = _normalize_version(args.min_version, "--min-version") if args.min_version else None
+    app_name = _validate_name(args.app, _APP_RE, "--app")
+    platform = _validate_name(args.platform, _PLATFORM_RE, "--platform")
+    manifest_name = _validate_name(args.manifest_name, re.compile(r"^[^\\/:*?\"<>|]+\.json$"), "--manifest-name")
+
+    src: Path = args.src
+    if not src.exists():
+        raise SystemExit(f"找不到 --src: {src}")
+    if src.is_file():
+        if src.suffix.lower() != ".exe":
+            raise SystemExit(f"--src 是文件时必须是 .exe：{src.name}")
+        exe_name = args.exe or src.name
+        _validate_name(exe_name, _EXE_RE, "--exe")
+        if exe_name.lower() != src.name.lower():
+            raise SystemExit(f"--src 是单文件 {src.name}，与 --exe {exe_name} 不一致")
+        exe_name = src.name
+    else:
+        exe_name = args.exe or guess_exe(src)
+        _validate_name(exe_name, _EXE_RE, "--exe")
+        if not (src / exe_name).is_file():
+            raise SystemExit(f"目录 {src} 下没有 {exe_name}，请检查 --exe")
+    if args.key_id is not None and not args.sign_key:
+        raise SystemExit("--key-id 需要与 --sign-key 一起使用")
+
+    out: Path = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    manifest_path = out / manifest_name
+    old_ver = _existing_version(manifest_path)
+    if old_ver and not args.force:
+        try:
+            newer = parse_version(args._version) > parse_version(old_ver)
+        except Exception:
+            newer = True
+        if not newer:
+            raise SystemExit(f"输出目录已有版本 {old_ver} >= {args._version}，拒绝版本回退/重复（如确需覆盖请加 --force）")
+
+    zip_name = f"{app_name}-{args._version}-{platform}.zip"
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".release-tmp-", dir=str(out.parent if out.parent.exists() else ".")))
+    try:
+        tmp_zip = tmp_dir / zip_name
+        names = make_zip(src, tmp_zip, list(args.exclude or []))
+        verify_zip(tmp_zip, exe_name, names)
+
+        manifest = build_manifest(args, tmp_zip, exe_name)
+        sp = urllib.parse.urlsplit(args.url_base) if args.url_base else None
+        if sp and (sp.hostname or "").lower().endswith("gitee.com") and manifest["size"] > GITEE_MAX_FILE_BYTES:
+            raise SystemExit(
+                f"更新包 {manifest['size'] / 1024 / 1024:.1f} MB 超过 Gitee 社区版单附件 100MB 限制；"
+                "请改用 OSS/GitHub 或从 Gitee 源移除"
+            )
+
+        tmp_manifest = tmp_dir / manifest_name
+        tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        # 事务化落盘：先生成并校验完，再清理旧产物并移入
+        for old in out.glob(f"{app_name}-*-{platform}.zip"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        shutil.move(str(tmp_zip), str(out / zip_name))
+        shutil.move(str(tmp_manifest), str(manifest_path))
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    print(f"[ok] {out / zip_name}  ({manifest['size'] / 1024 / 1024:.2f} MB)")
     print(f"[ok] {manifest_path}")
     print("sha256:", manifest["sha256"])
     print("manifest url:", manifest["url"])
+    if args.sign_key:
+        print(f"signed: key_id={manifest['key_id']}")
+    else:
+        print("[warn] 未签名 manifest（仅限内部测试）；客户端默认会拒绝未签名更新，正式发布请加 --sign-key")
     print("下一步：把 zip 和 manifest 上传（GitHub/Gitee Release 附件放一起；Gitee 也可把 manifest 提交进仓库，用 raw 地址）。")
     return 0
 
