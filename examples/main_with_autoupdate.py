@@ -44,8 +44,8 @@ if _cfg is not None:
     MANIFEST_URLS = list(_cfg.MANIFEST_URLS)
     TRUSTED_KEYS = dict(_cfg.TRUSTED_KEYS)
 else:
-    APP_NAME = "MyApp"
-    EXE_NAME = "MyApp.exe"
+    APP_NAME = "YourApp"
+    EXE_NAME = "YourApp.exe"
     APP_VERSION = "1.0.0"
     # 示例占位符：先运行 python tools/init_project.py 生成真实配置
     MANIFEST_URLS = [
