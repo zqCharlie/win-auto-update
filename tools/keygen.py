@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""生成 Ed25519 更新签名密钥（零依赖，纯标准库）。
+
+用法：
+  python tools/keygen.py --out keys/update_private.key
+
+产物：
+  - keys/update_private.key：64 位十六进制私钥种子（务必保密，不进仓库、不进客户端；
+    仅放离线发布机或 CI Secret；文件权限尽量设为仅本人可读写）
+  - 终端打印 key_id 与公钥，把公钥配置到客户端的 trusted_keys = {"<key_id>": "<公钥>"}
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "updater") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "updater"))
+from app_updater import ed25519_publickey, public_key_id  # noqa: E402
+
+
+def main(argv: list | None = None) -> int:
+    ap = argparse.ArgumentParser(description="生成 Ed25519 更新签名密钥")
+    ap.add_argument("--out", default="keys/update_private.key", help="私钥种子输出文件")
+    ap.add_argument("--force", action="store_true", help="覆盖已存在的私钥文件")
+    args = ap.parse_args(argv)
+
+    out = Path(args.out)
+    if out.exists() and not args.force:
+        raise SystemExit(f"私钥文件已存在: {out}（如确需覆盖请加 --force；覆盖后旧公钥签名的 manifest 将无法被新客户端验证）")
+    seed = os.urandom(32)
+    pub = ed25519_publickey(seed)
+    kid = public_key_id(pub)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(seed.hex() + "\n", encoding="utf-8")
+    try:
+        os.chmod(out, 0o600)
+    except OSError:
+        pass
+    print(f"[ok] 私钥已写入: {out}（请妥善保管，不要提交到仓库）")
+    print(f"key_id: {kid}")
+    print(f"public_key: {pub.hex()}")
+    print("客户端配置：")
+    print(f'    trusted_keys = {{"{kid}": "{pub.hex()}"}}')
+    print("发布命令：")
+    print(f"    python tools/make_release.py ... --sign-key {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
