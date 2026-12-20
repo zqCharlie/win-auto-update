@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "SemVer 版本，如 1.1.0"
+        description: "SemVer 版本，必须大于 autoupdate.json 当前版本，如 1.1.0"
         required: true
         type: string
       notes:
@@ -18,6 +18,12 @@ on:
 
 permissions:
   contents: write
+  actions: write
+
+# 并发保护：同一仓库同时只允许一个发布流程，且不取消进行中的发布
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
 
 env:
   # 改成目标项目的 PyInstaller 入口脚本；如有额外 --hidden-import / --add-data，在 Build exe 步骤补充
@@ -25,9 +31,13 @@ env:
 
 jobs:
   publish:
+    # 只允许在分支上触发，禁止在 tag 上 dispatch（避免 git push origin HEAD:<tag> 语义错误）
+    if: github.ref_type == 'branch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -35,6 +45,13 @@ jobs:
 
       - name: Install build dependencies
         run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Validate release version is newer than current config
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python -c "import json,os,sys; sys.path.insert(0,'updater'); from app_updater import VERSION_RE, parse_version; v=os.environ['VERSION'].strip().lstrip('vV'); cur=str(json.load(open('autoupdate.json',encoding='utf-8'))['app']['version']).strip(); assert VERSION_RE.match(v), '版本格式不合法: '+v; assert parse_version(v) > parse_version(cur), '版本 '+v+' 必须大于 autoupdate.json 当前版本 '+cur+'（同版本重发请手工运行 publish_release.py --version '+cur+' --republish）'; print('version ok:', v, '>', cur)"
 
       - name: Sync version to config
         shell: pwsh
@@ -53,12 +70,12 @@ jobs:
           if (Test-Path tests) { python -m unittest discover -s tests }
           if (Test-Path tools/self_test.py) { python tools/self_test.py }
 
-      - name: Commit version bump and tag
+      - name: Commit version bump (no tag yet)
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          # 让 tag 指向含最新 APP_VERSION 的提交，避免克隆 tag 重新构建时自报旧版本
+          # 只提交版本号并推送分支；tag 在发布成功后再确保存在，避免失败留孤儿 tag 或被重发移动
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add autoupdate.json autoupdate_config.py
@@ -66,10 +83,9 @@ jobs:
             git commit -m "chore(release): v$env:VERSION"
           }
           $sha = git rev-parse HEAD
-          git tag -f "v$env:VERSION"
           git push origin "HEAD:${{ github.ref_name }}"
-          git push -f origin "refs/tags/v$env:VERSION"
-          Write-Host "Release tag v$env:VERSION -> $sha (APP_VERSION synced in commit)"
+          "VERSION_COMMIT=$sha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Version bump commit $sha (tag will be created/checked after publish succeeds)"
 
       - name: Build exe
         shell: pwsh
@@ -106,7 +122,44 @@ jobs:
           NOTES: ${{ inputs.notes }}
         run: python tools/publish_release.py --version "$env:VERSION" --notes "$env:NOTES" --skip-missing-tokens
 
+      - name: Ensure release tag at version commit (never move existing tag)
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          # 发布（含回读校验）成功后才落 tag；已存在则校验其指向，不 force 移动
+          $tag = "v$env:VERSION"
+          $refs = git ls-remote --tags origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "无法检查远端 tag $tag" }
+          if ([string]::IsNullOrWhiteSpace($refs)) {
+            git tag -a $tag -m "Release $tag" "$env:VERSION_COMMIT"
+            git push origin "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw "推送 tag $tag 失败" }
+            Write-Host "Created tag $tag -> $env:VERSION_COMMIT"
+          } else {
+            git fetch origin "refs/tags/${tag}:refs/tags/${tag}" --force
+            $tagCommit = (git rev-list -n 1 $tag).Trim()
+            if ($tagCommit -ne $env:VERSION_COMMIT) {
+              throw "tag $tag 已存在且指向 $tagCommit，与本次版本提交 $env:VERSION_COMMIT 不同；拒绝移动已有 tag"
+            }
+            Write-Host "Tag $tag already exists and points to $env:VERSION_COMMIT"
+          }
+
+      - name: Trigger mirror workflow explicitly (GITHUB_TOKEN pushes do not trigger push workflows)
+        if: ${{ hashFiles('.github/workflows/mirror-gitee.yml') != '' }}
+        shell: pwsh
+        env:
+          # 建议配置 MIRROR_TOKEN（PAT）确保能触发 workflow；未配置时尝试 GITHUB_TOKEN
+          GH_TOKEN: ${{ secrets.MIRROR_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run mirror-gitee.yml --ref "${{ github.ref_name }}"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "无法自动触发 mirror-gitee.yml（GITHUB_TOKEN 可能无权限触发 workflow）。请配置 MIRROR_TOKEN 或手工运行 mirror-gitee.yml。"
+          }
+
       - name: Upload release artifacts for audit
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: update-${{ inputs.version }}
