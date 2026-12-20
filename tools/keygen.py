@@ -23,7 +23,19 @@ if str(_ROOT / "updater") not in sys.path:
 from app_updater import ed25519_publickey, public_key_id  # noqa: E402
 
 
+def _ensure_utf8_stdio() -> None:
+    """避免 Windows 非 UTF-8 控制台/CI 打印中文时 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list | None = None) -> int:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="生成 Ed25519 更新签名密钥")
     ap.add_argument("--out", default="keys/update_private.key", help="私钥种子输出文件")
     ap.add_argument("--force", action="store_true", help="覆盖已存在的私钥文件")
