@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Tkinter 主程序接入 AutoUpdater 的完整示例（线程安全版）。
 
 使用方式：
@@ -27,7 +26,7 @@ except ModuleNotFoundError:  # 直接在仓库里运行时，从 updater/ 导入
     from app_updater import AutoUpdater, UpdateCancelled
 
 APP_NAME = "MyApp"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # 示例占位符：换成你自己的仓库地址（GitHub 与 Gitee 默认分支均为 main，按实际填写）
 MANIFEST_URLS = [
@@ -46,7 +45,7 @@ def _configured() -> bool:
 class UpdateApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.events: "queue.Queue[tuple]" = queue.Queue()
+        self.events: queue.Queue[tuple] = queue.Queue()
         self.updating = False
         self.exit_code = 0
         self.updater = None
