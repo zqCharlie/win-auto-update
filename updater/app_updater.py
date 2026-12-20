@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.2.1。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.3.0。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -57,7 +57,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 __all__ = [
     "VERSION_RE",
