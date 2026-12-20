@@ -831,5 +831,156 @@ class ConcurrentProbeTests(UpdaterTestBase):
             server.server_close()
 
 
+
+class FiveReviewHardeningTests(UpdaterTestBase):
+    def test_manifest_expires_and_timestamp_validation(self):
+        self.write_manifest(self.build_release(
+            published_at="2026-12-01T00:00:00Z", expires="2000-01-01T00:00:00Z")[0])
+        u = self.make_updater()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("已过期" in line for line in self.logs), self.logs)
+
+        self.logs.clear()
+        self.write_manifest(self.build_release(published_at="2026-12-01T00:00:00")[0])
+        u2 = self.make_updater()
+        self.assertIsNone(u2.check(force=True))
+        self.assertTrue(any("published_at" in line and "UTC" in line for line in self.logs), self.logs)
+
+    def test_anti_rollback_version_and_published_at_watermarks(self):
+        self.write_manifest(self.build_release(version="1.2.0", published_at="2026-12-10T00:00:00Z")[0])
+        u = self.make_updater()
+        self.assertIsNotNone(u.check(force=True))
+
+        # 版本回退：同通道收到低于已见最高版本的 manifest 时拒绝
+        self.write_manifest(self.build_release(version="1.1.0", published_at="2026-12-11T00:00:00Z")[0])
+        self.logs.clear()
+        u2 = self.make_updater()
+        self.assertIsNone(u2.check(force=True))
+        self.assertTrue(any("拒绝疑似回滚" in line for line in self.logs), self.logs)
+
+        # published_at 回退：版本更高但发布时间早于已见最高，同样拒绝
+        self.write_manifest(self.build_release(version="1.3.0", published_at="2026-11-01T00:00:00Z")[0])
+        self.logs.clear()
+        self.assertIsNone(u2.check(force=True))
+        self.assertTrue(any("published_at 回退" in line for line in self.logs), self.logs)
+
+        # 人工应急 allow_rollback=True 放行旧 manifest，但不降低已记录水位
+        self.write_manifest(self.build_release(version="1.1.0", published_at="2026-12-11T00:00:00Z")[0])
+        u3 = self.make_updater(allow_rollback=True)
+        got = u3.check(force=True)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["version"], "1.1.0")
+        state = json.loads(u3.state_file.read_text("utf-8"))
+        self.assertEqual(state["highest_seen_version"], "1.2.0")
+
+    def test_backoff_log_emitted_once_per_window(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater(check_interval=0, failure_backoff=3600)
+        self.assertIsNotNone(u.check(force=True))
+        (self.src / "latest.json").unlink()
+        self.assertIsNone(u.check(force=True))
+        self.logs.clear()
+        self.assertIsNone(u.check())
+        self.assertIsNone(u.check())
+        self.assertIsNone(u.check())
+        backoff_lines = [x for x in self.logs if "距上次检查失败不足" in x]
+        self.assertEqual(len(backoff_lines), 1, self.logs)
+
+    def test_update_session_holds_instance_lock_across_steps(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        with u.session() as session:
+            self.assertIsNotNone(session.check())
+            downloaded = session.download()
+            staging = session.extract()
+            self.assertTrue(downloaded.is_file())
+            self.assertTrue((staging / "MyApp.exe").is_file())
+            # 持锁期间其他实例 cleanup 不应删掉下载包/staging
+            other = self.make_updater()
+            other.cleanup()
+            self.assertTrue(downloaded.is_file())
+            self.assertTrue((staging / "MyApp.exe").is_file())
+        self.assertIsNone(u._instance_lock)
+        u.cleanup()
+        self.assertFalse(staging.exists())
+        self.assertFalse(downloaded.exists())
+
+    def test_rollback_failed_blocks_new_install_and_releases_lock(self):
+        self.write_manifest(self.build_release(version="2.0.0")[0])
+        u = self.make_updater()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old")
+        staging = u.work_dir / "staging"
+        staging.mkdir(parents=True)
+        (staging / "MyApp.exe").write_bytes(b"new")
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.result_file.write_text(
+            "status=rollback_failed\nfrom=1.0.0\nto=1.5.0\nrc=8\nrollback_rc=16\nbackup=X\n", "utf-8")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+            popen.assert_not_called()
+        self.assertIn("回滚失败", str(cm.exception))
+        self.assertIsNone(u._instance_lock)
+        self.assertTrue(u.result_file.exists())
+
+    def test_install_uses_unique_backup_bat_log_and_incomplete_result_fields(self):
+        self.write_manifest(self.build_release(version="2.0.0")[0])
+        u = self.make_updater()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old")
+        staging = u.work_dir / "staging"
+        staging.mkdir(parents=True)
+        (staging / "MyApp.exe").write_bytes(b"new")
+        u._manifest = {"version": "2.0.0"}
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au.subprocess, "Popen"):
+            bat = u.install(staging)
+        self.assertRegex(bat.name, r"^apply_update_\d+_\d+_[0-9a-f]{8}\.bat$")
+        data = bat.read_text(encoding="utf-8", errors="replace")
+        self.assertNotIn('rmdir /s /q "%BACKUP%"', data)
+        self.assertIn('if exist "%BACKUP%" goto backup_failed', data)
+        self.assertIn("backup=%BACKUP%", data)
+        self.assertIn("log=%LOG%", data)
+        self.assertRegex(data, r"apply_update_\d+_\d+_[0-9a-f]{8}\.log")
+        self.assertIn("1.0.0-", data)
+        # rollback_failed 分支不得自动启动 exe
+        seg = data[data.index("if %RRC% GEQ 8"):data.index(":end")]
+        seg_lines = seg.splitlines()
+        rb_idx = next(i for i, line in enumerate(seg_lines) if "status=rollback_failed" in line)
+        start_lines = [line for line in seg_lines[rb_idx + 1:] if 'start ""' in line]
+        self.assertTrue(start_lines)
+        self.assertTrue(all("if %RRC% LSS 8" in line for line in start_lines), start_lines)
+
+    def test_cleanup_rotates_old_logs_and_keeps_latest_ten(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        old_log = u.work_dir / "apply_update_old.log"
+        old_log.write_text("old", "utf-8")
+        old_time = time.time() - 48 * 3600
+        os.utime(old_log, (old_time, old_time))
+        old_apply = u.work_dir / "apply.log"
+        old_apply.write_text("old", "utf-8")
+        os.utime(old_apply, (old_time, old_time))
+        base = time.time() - 5
+        for i in range(12):
+            f = u.work_dir / f"apply_update_{i:02d}.log"
+            f.write_text("recent", "utf-8")
+            os.utime(f, (base + i, base + i))
+        u.cleanup()
+        self.assertFalse(old_log.exists())
+        self.assertFalse(old_apply.exists())
+        remaining = sorted(p.name for p in u.work_dir.glob("apply*.log"))
+        self.assertEqual(len(remaining), 10)
+        # 保留最新的 10 个（02..11）
+        self.assertIn("apply_update_11.log", remaining)
+        self.assertNotIn("apply_update_00.log", remaining)
+        self.assertNotIn("apply_update_01.log", remaining)
+
+
 if __name__ == "__main__":
     unittest.main()

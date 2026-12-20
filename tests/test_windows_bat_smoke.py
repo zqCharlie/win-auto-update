@@ -49,6 +49,8 @@ class WindowsBatIntegrationTests(unittest.TestCase):
         proc.wait(timeout=10)
         result = self._run_bat(pid, wait_seconds=10)
         self.assertIn("status=ok", result)
+        self.assertIn("backup=", result)
+        self.assertIn("log=", result)
         self.assertEqual((self.app / "MyApp.exe").read_bytes(), b"new exe v2")
         self.assertFalse((self.app / "old_only.txt").exists())
         self.assertEqual((self.work / "backup" / "MyApp.exe").read_bytes(), b"old exe")
@@ -69,6 +71,20 @@ class WindowsBatIntegrationTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 sleeper.kill()
 
+
+    def test_existing_backup_dir_fails_safely_without_deleting_it(self):
+        backup = self.work / "backup"
+        backup.mkdir()
+        (backup / "keep.txt").write_text("keep", "utf-8")
+        proc = subprocess.Popen(["cmd.exe", "/c", "exit", "0"])
+        pid = proc.pid
+        proc.wait(timeout=10)
+        result = self._run_bat(pid, wait_seconds=10)
+        self.assertIn("status=backup_failed", result)
+        self.assertIn("backup=", result)
+        self.assertEqual((self.app / "MyApp.exe").read_bytes(), b"old exe")
+        self.assertTrue((self.app / "old_only.txt").exists())
+        self.assertEqual((backup / "keep.txt").read_text("utf-8"), "keep")
 
 if __name__ == "__main__":
     unittest.main()

@@ -271,5 +271,34 @@ class MakeReleaseTests(unittest.TestCase):
         _, msg, _ = self.run_release(expect_fail=True)
         self.assertIn("符号链接", msg)
 
+    def test_published_at_utc_and_expires_fields(self):
+        rc, _, _ = self.run_release(
+            "--published-at", "2026-12-21T08:00:00+08:00",
+            "--expires", "2099-01-01T00:00:00Z",
+        )
+        self.assertEqual(rc, 0)
+        manifest = json.loads((self.out / "latest.json").read_text("utf-8"))
+        self.assertEqual(manifest["published_at"], "2026-12-21T00:00:00Z")
+        self.assertEqual(manifest["expires"], "2099-01-01T00:00:00Z")
+        self.assertRegex(manifest["published_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        # 缺少时区的时间戳拒绝，避免本地时区歧义
+        for flag in ("--published-at", "--expires"):
+            _, msg, _ = self.run_release(flag, "2026-12-21T08:00:00", expect_fail=True)
+            self.assertIn("时区", msg)
+
+    def test_exe_name_shared_validation_rejects_reserved_and_edges(self):
+        self.assertIs(make_release.validate_exe_name, au.validate_exe_name)
+        for bad in ("CON.exe", "NUL.exe", "COM1.exe", " MyApp.exe", "MyApp.exe ", "MyApp.exe.", "a/b.exe", "MyApp.txt"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                au.validate_exe_name(bad)
+        for good in ("MyApp.exe", "My.App-2.exe", "应用.exe"):
+            self.assertEqual(au.validate_exe_name(good), good)
+        for bad in ("CON.exe", "LPT1.exe", " MyApp.exe", "MyApp.exe "):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                make_release.main([
+                    "--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist),
+                    "--exe", bad, "--out", str(self.out),
+                ])
+
 if __name__ == "__main__":
     unittest.main()
