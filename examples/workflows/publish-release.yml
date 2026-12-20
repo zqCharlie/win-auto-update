@@ -53,6 +53,24 @@ jobs:
           if (Test-Path tests) { python -m unittest discover -s tests }
           if (Test-Path tools/self_test.py) { python tools/self_test.py }
 
+      - name: Commit version bump and tag
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          # 让 tag 指向含最新 APP_VERSION 的提交，避免克隆 tag 重新构建时自报旧版本
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add autoupdate.json autoupdate_config.py
+          if (-not (git diff --cached --quiet)) {
+            git commit -m "chore(release): v$env:VERSION"
+          }
+          $sha = git rev-parse HEAD
+          git tag -f "v$env:VERSION"
+          git push origin "HEAD:${{ github.ref_name }}"
+          git push -f origin "refs/tags/v$env:VERSION"
+          Write-Host "Release tag v$env:VERSION -> $sha (APP_VERSION synced in commit)"
+
       - name: Build exe
         shell: pwsh
         run: |
@@ -76,6 +94,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           NOTES: ${{ inputs.notes }}
+        # dry-run 与正式发布共用 release/<source>/；发布脚本发现同版本会自动按 --republish 处理
         run: python tools/publish_release.py --version "$env:VERSION" --notes "$env:NOTES" --dry-run
 
       - name: Publish to update sources
