@@ -48,13 +48,14 @@ python make_release.py --app MyApp --version 1.2.0 --src dist\MyApp --out releas
 
 ```python
 manifest_urls = [
-    "https://gitee.com/<gitee-user>/win-auto-update/raw/main/update/latest.json",
+    "https://gitee.com/<gitee-user>/win-auto-update/raw/master/update/latest.json",
     "https://github.com/zqCharlie/win-auto-update/releases/latest/download/latest.json",
 ]
 ```
 
 说明：
 
+- Gitee raw 地址里的分支名按仓库**实际默认分支**填写：本仓库（`zqcharlie9/win-auto-update`）默认分支是 `master`；GitHub 仓库 `zqCharlie/win-auto-update` 默认分支是 `main`。写错分支会 404。
 - 更新源可以任意组合（Gitee、GitHub、OSS、共享盘），多配几个只是多几行地址。
 - Gitee 版 zip 超过 100MB 传不上去时，把 Gitee 从列表里去掉，或改用 OSS 作为国内源即可。
 - Gitee 的 raw 地址若因缓存晚几分钟才更新，不影响：多源取最高版本，GitHub 源会先把新版本报出来。
@@ -92,7 +93,7 @@ from app_updater import AutoUpdater
 
 APP_VERSION = "1.2.0"
 MANIFEST_URLS = [
-    "https://gitee.com/<gitee-user>/win-auto-update/raw/main/update/latest.json",
+    "https://gitee.com/<gitee-user>/win-auto-update/raw/master/update/latest.json",
     "https://github.com/zqCharlie/win-auto-update/releases/latest/download/latest.json",
 ]
 
