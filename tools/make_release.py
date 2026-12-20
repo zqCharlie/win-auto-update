@@ -38,7 +38,7 @@ import sys
 import tempfile
 import urllib.parse
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +48,8 @@ from app_updater import (
     _DEFAULT_MAX_EXTRACT_BYTES,
     _DEFAULT_MAX_EXTRACT_ENTRIES,
     _MAX_MANIFEST_BYTES,
+    APP_NAME_RE,
+    PLATFORM_RE,
     VERSION_RE,
     _validate_zip_member_name,
     canonical_manifest_bytes,
@@ -55,15 +57,15 @@ from app_updater import (
     ed25519_sign,
     parse_version,
     public_key_id,
+    validate_exe_name,
 )
 
 GITEE_MAX_FILE_BYTES = 100 * 1024 * 1024  # Gitee 社区版单附件 100MB
 MAX_MANIFEST_BYTES = _MAX_MANIFEST_BYTES
 MAX_EXTRACT_BYTES = _DEFAULT_MAX_EXTRACT_BYTES
 MAX_EXTRACT_ENTRIES = _DEFAULT_MAX_EXTRACT_ENTRIES
-_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_PLATFORM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-_EXE_RE = re.compile(r'^[^\\/:*?"<>|\x00-\x1f]+\.exe$', re.IGNORECASE)
+_APP_RE = APP_NAME_RE
+_PLATFORM_RE = PLATFORM_RE
 _EXCLUDE_DIRS = {"__pycache__", ".git", ".idea", ".vscode"}
 _EXCLUDE_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 _EXCLUDE_SUFFIXES = {".pdb", ".log", ".tmp", ".pyc", ".pyo"}
@@ -252,8 +254,10 @@ def build_manifest(args, zip_path: Path, exe_name: str) -> dict:
         "exe": exe_name,
         "notes": args.notes,
         "mandatory": bool(args.mandatory),
-        "published_at": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
+        "published_at": args._published_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
     }
+    if args.expires:
+        manifest["expires"] = args.expires
     if args.min_version:
         manifest["min_version"] = args._min_version
 
@@ -301,6 +305,8 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--notes", default=None, help="更新说明（展示给用户，可含换行）")
     ap.add_argument("--mandatory", action="store_true", help="标记为强制更新")
     ap.add_argument("--min-version", default=None, help="低于该版本的客户端一律强制更新，如 1.5.0")
+    ap.add_argument("--published-at", default=None, help="manifest 发布时间（UTC ISO8601，默认当前 UTC 时间；测试可覆盖）")
+    ap.add_argument("--expires", default=None, help="可选：manifest 过期时间（UTC ISO8601，过期后客户端拒绝）")
     ap.add_argument("--url-base", default=None, help="zip 下载目录前缀；给出后 manifest.url 为绝对地址")
     ap.add_argument("--manifest-name", default=None, help="manifest 文件名（可来自配置，默认 latest.json）")
     ap.add_argument("--sign-key", default=None, help="Ed25519 私钥种子文件（可来自配置）")
@@ -346,6 +352,21 @@ def main(argv: list | None = None) -> int:
             raise SystemExit(f"缺少 {flag}（可命令行传入，或写入 autoupdate.json）")
 
     args._version = _normalize_version(args.version)
+    args._published_at = None
+    for label, value in (("--published-at", args.published_at), ("--expires", args.expires)):
+        if value:
+            from datetime import datetime as _dt
+            try:
+                dt = _dt.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise SystemExit(f"非法的 {label}: {value!r}（需要带时区的 ISO8601，如 2026-01-01T00:00:00Z）") from exc
+            if dt.tzinfo is None:
+                raise SystemExit(f"非法的 {label}: {value!r}（必须带 UTC 时区）")
+            norm = dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if label == "--published-at":
+                args._published_at = norm
+            else:
+                args.expires = norm
     args._min_version = _normalize_version(args.min_version, "--min-version") if args.min_version else None
     if args._min_version and parse_version(args._min_version) > parse_version(args._version):
         raise SystemExit(
@@ -362,13 +383,20 @@ def main(argv: list | None = None) -> int:
         if src.suffix.lower() != ".exe":
             raise SystemExit(f"--src 是文件时必须是 .exe：{src.name}")
         exe_name = args.exe or src.name
-        _validate_name(exe_name, _EXE_RE, "--exe")
+        try:
+            validate_exe_name(exe_name, "--exe")
+            validate_exe_name(src.name, "--src")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         if exe_name.lower() != src.name.lower():
             raise SystemExit(f"--src 是单文件 {src.name}，与 --exe {exe_name} 不一致")
         exe_name = src.name
     else:
         exe_name = args.exe or guess_exe(src)
-        _validate_name(exe_name, _EXE_RE, "--exe")
+        try:
+            validate_exe_name(exe_name, "--exe")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         if not (src / exe_name).is_file():
             raise SystemExit(f"目录 {src} 下没有 {exe_name}，请检查 --exe")
     out: Path = args.out

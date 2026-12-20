@@ -22,7 +22,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "updater") not in sys.path:
     sys.path.insert(0, str(_ROOT / "updater"))
-from app_updater import VERSION_RE  # noqa: E402
+from app_updater import VERSION_RE, parse_version  # noqa: E402
 
 _APP_VERSION_RE = re.compile(r"^(APP_VERSION\s*=\s*)(['\"])([^'\"]+)\2", re.M)
 
@@ -34,30 +34,20 @@ def _atomic_write(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _set_config_version(cfg_path: Path, version: str) -> None:
-    try:
-        data = json.loads(cfg_path.read_text("utf-8"))
-    except FileNotFoundError as exc:
-        raise SystemExit(f"找不到配置文件: {cfg_path}") from exc
-    except Exception as exc:
-        raise SystemExit(f"配置文件不是合法 JSON: {cfg_path} ({exc})") from exc
+def _render_config_version(cfg_path: Path, data: dict, version: str) -> str:
     if not isinstance(data, dict) or not isinstance(data.get("app"), dict):
         raise SystemExit(f"配置文件缺少 app 对象: {cfg_path}")
+    data = json.loads(json.dumps(data, ensure_ascii=False))
     data["app"]["version"] = version
-    _atomic_write(cfg_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
-def _set_client_version(client_path: Path, version: str) -> str:
-    try:
-        text = client_path.read_text("utf-8")
-    except FileNotFoundError as exc:
-        raise SystemExit(f"找不到客户端配置文件: {client_path}") from exc
+def _render_client_version(client_path: Path, text: str, version: str) -> str:
     new_text, count = _APP_VERSION_RE.subn(
         lambda m: f"{m.group(1)}{m.group(2)}{version}{m.group(2)}", text, count=1
     )
     if count != 1:
         raise SystemExit(f"{client_path} 中未找到 APP_VERSION = \"...\" 赋值")
-    _atomic_write(client_path, new_text)
     return new_text
 
 
@@ -75,6 +65,7 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--client-config", default=None,
                     help="客户端配置（默认读取配置 paths.client_config，否则 autoupdate_config.py）")
     ap.add_argument("--tag", action="store_true", help="同时创建本地 git tag v<version>（不自动 push）")
+    ap.add_argument("--allow-downgrade", action="store_true", help="显式允许把版本号降到低于当前版本/现存 tag（危险）")
     args = ap.parse_args(argv)
 
     version = str(args.version).strip().lstrip("vV")
@@ -82,7 +73,8 @@ def main(argv: list | None = None) -> int:
         raise SystemExit(f"非法的版本号: {args.version!r}（需要 SemVer，如 1.2.0 或 1.2.0-beta.1）")
     cfg_path = Path(args.config).expanduser().resolve()
     try:
-        data = json.loads(cfg_path.read_text("utf-8"))
+        cfg_text = cfg_path.read_text("utf-8")
+        data = json.loads(cfg_text)
     except FileNotFoundError as exc:
         raise SystemExit(f"找不到配置文件: {cfg_path}") from exc
     except Exception as exc:
@@ -94,19 +86,56 @@ def main(argv: list | None = None) -> int:
         client_path = (cfg_path.parent / client_path).resolve()
 
     old_cfg = data.get("app", {}).get("version") if isinstance(data.get("app"), dict) else None
-    _set_config_version(cfg_path, version)
-    _set_client_version(client_path, version)
-    print(f"[bump] {cfg_path.name}: app.version {old_cfg!r} -> {version!r}")
-    print(f"[bump] {client_path.name}: APP_VERSION -> {version!r}")
+    try:
+        new_tuple, old_tuple = parse_version(version), parse_version(str(old_cfg or ""))
+    except ValueError:
+        new_tuple = old_tuple = None
+    if old_tuple is not None and new_tuple is not None and new_tuple < old_tuple and not args.allow_downgrade:
+        raise SystemExit(
+            f"拒绝降级：当前版本 {old_cfg} > 目标版本 {version}（如确需回退请显式加 --allow-downgrade）"
+        )
+    # 先完整读取并校验两端，全部通过后再写入，避免配置半写导致版本失配
+    try:
+        client_text = client_path.read_text("utf-8")
+    except FileNotFoundError as exc:
+        raise SystemExit(f"找不到客户端配置文件: {client_path}") from exc
+    new_cfg_text = _render_config_version(cfg_path, data, version)
+    new_client_text = _render_client_version(client_path, client_text, version)
 
+    tag = f"v{version}"
     if args.tag:
-        tag = f"v{version}"
         probe = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
         if probe.returncode != 0:
             raise SystemExit("--tag 需要在 git 仓库内执行")
         exists = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True, text=True)
         if exists.returncode == 0:
             raise SystemExit(f"本地 tag 已存在: {tag}")
+        if not args.allow_downgrade:
+            listed = subprocess.run(["git", "tag", "-l", "v*"], capture_output=True, text=True)
+            newer = []
+            for name in listed.stdout.splitlines():
+                raw = str(name).strip().lstrip("vV")
+                try:
+                    if VERSION_RE.match(raw) and parse_version(raw) > parse_version(version):
+                        newer.append(name)
+                except ValueError:
+                    pass
+            if newer:
+                raise SystemExit(
+                    f"拒绝创建低于现存 tag 的版本 {tag}；现存更高 tag: {', '.join(sorted(newer))}"
+                    "（如确需回退请显式加 --allow-downgrade）"
+                )
+
+    _atomic_write(cfg_path, new_cfg_text)
+    try:
+        _atomic_write(client_path, new_client_text)
+    except BaseException:
+        _atomic_write(cfg_path, cfg_text)
+        raise
+    print(f"[bump] {cfg_path.name}: app.version {old_cfg!r} -> {version!r}")
+    print(f"[bump] {client_path.name}: APP_VERSION -> {version!r}")
+
+    if args.tag:
         res = subprocess.run(["git", "tag", "-a", tag, "-m", f"Release {tag}"], capture_output=True, text=True)
         if res.returncode != 0:
             raise SystemExit(f"创建 tag 失败: {res.stderr.strip()}")

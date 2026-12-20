@@ -29,12 +29,18 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "updater") not in sys.path:
     sys.path.insert(0, str(_ROOT / "updater"))
 
-from app_updater import VERSION_RE, ed25519_publickey, public_key_id  # noqa: E402
+from app_updater import (  # noqa: E402
+    APP_NAME_RE,
+    PLATFORM_RE,
+    VERSION_RE,
+    ed25519_publickey,
+    public_key_id,
+    validate_exe_name,
+)
 from app_updater import __version__ as TEMPLATE_VERSION  # noqa: E402
 
-_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_EXE_RE = re.compile(r'^[^\\/:*?"<>|\x00-\x1f]+\.exe$', re.IGNORECASE)
-_PLATFORM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_APP_RE = APP_NAME_RE
+_PLATFORM_RE = PLATFORM_RE
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _MANIFEST_NAME_RE = re.compile(r"^[^\\/:*?\"<>|]+\.json$")
@@ -276,6 +282,66 @@ def _paths_equal(a: bytes, b: Path) -> bool:
         return False
 
 
+def _render_scaffold(app: str, config_name: str) -> dict[str, str]:
+    """--with-ci 生成的可运行工程骨架（CI / pyproject / SECURITY / README）。"""
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", app).lower() or "app"
+    ci = """name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install tools
+        run: python -m pip install --upgrade pip ruff
+      - name: Ruff
+        run: ruff check .
+      - name: Tests
+        run: |
+          if [ -d tests ]; then python -m unittest discover -s tests; fi
+          if [ -f tools/self_test.py ]; then python tools/self_test.py; fi
+"""
+    pyproject = f"""[project]
+name = "{safe_name}"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+"""
+    security = f"""# 安全说明
+
+`{app}` 使用 `win-auto-update` 生成的 Ed25519 签名在线更新链路。
+
+- 客户端只信任 `autoupdate_config.py` 中 `TRUSTED_KEYS` 登记的公钥；
+- 私钥不要提交到仓库，发布时通过 `paths.sign_key` 或 `AUTOUPDATE_SIGN_KEY` 提供；
+- 密钥轮换：先在新版本内置新旧两把公钥 -> 切换签名私钥 -> 下个版本移除旧公钥；
+- 发布配置见 `{config_name}`，更新协议与回滚保护见 `docs/`（若已复制）。
+"""
+    readme = f"""# {app}
+
+由 `win-auto-update` 模板初始化的自动更新接入工程。
+
+- 配置：`{config_name}`、`autoupdate_config.py`
+- 发布：`python tools/bump_version.py <version> --config {config_name}`，再运行 `tools/publish_release.py`
+- 接入说明：`AUTOUPDATE.md`
+"""
+    return {
+        ".github/workflows/ci.yml": ci,
+        "pyproject.toml": pyproject,
+        "SECURITY.md": security,
+        "README.md": readme,
+    }
+
+
 def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
                     print_only: bool = False) -> int:
     meta_path = target / ".autoupdate-template.json"
@@ -286,14 +352,37 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
     except Exception as exc:
         raise SystemExit(f"模板元数据损坏 {meta_path}: {exc}") from exc
     old_files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
-    # 只升级已登记的文件 + 核心工具文件：--no-tests 初始化的工程不会在升级时被塞回 tests/examples/self_test
+    options = meta.get("options") if isinstance(meta.get("options"), dict) else {}
+    if "include_tests" in options:
+        include_tests = bool(options.get("include_tests"))
+    else:
+        # 旧版 meta 没有 options：tests/ 存在且旧记录包含测试文件时推断为包含测试
+        include_tests = (target / "tests").is_dir() and any(k.startswith("tests/") for k in old_files)
+    include_ci = bool(options.get("include_ci", False))
+    app = str(meta.get("app") or "")
+    config_name = str(meta.get("config_name") or "autoupdate.json")
+    if include_ci and not app:
+        try:
+            cfg = json.loads((target / config_name).read_text("utf-8"))
+            app = str((cfg.get("app") or {}).get("name") or "")
+        except Exception:
+            app = "App"
+    scaffold = _render_scaffold(app, config_name) if include_ci else {}
+
+    def source_bytes(rel: str) -> bytes:
+        if rel in scaffold:
+            return scaffold[rel].encode("utf-8")
+        return (_ROOT / rel).read_bytes()
+
+    # 按初始化选项集合升级：老工程新增的模板测试/脚手架也能被补齐；--no-tests 工程不会补回 tests
     rels = [rel for rel in _COPY_FILES if (_ROOT / rel).is_file()]
-    rels += [rel for rel in _COPY_EXTRA_FILES if rel in old_files and (_ROOT / rel).is_file()]
+    if include_tests:
+        rels += [rel for rel in _COPY_EXTRA_FILES if (_ROOT / rel).is_file()]
+    rels += list(scaffold)
     to_update, unchanged, conflicts = [], [], []
     for rel in rels:
-        src = _ROOT / rel
         dst = target / rel
-        src_bytes = src.read_bytes()
+        src_bytes = source_bytes(rel)
         if dst.is_file():
             cur = dst.read_bytes()
             if cur == src_bytes:
@@ -329,7 +418,7 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
     )
     if str(meta.get("template_version", "?")) != TEMPLATE_VERSION:
         print(f"[warn] 模板版本变化 {meta.get('template_version', '?')} -> {TEMPLATE_VERSION}，建议查看 CHANGELOG.md")
-    all_template = set(_copy_plan(True))
+    all_template = set(_copy_plan(True)) | set(_render_scaffold("App", "autoupdate.json"))
     removed_kept = sorted(set(old_files) - all_template)
     if removed_kept:
         print(f"[upgrade] 模板已移除但工程仍保留（不自动删除）: {removed_kept}")
@@ -337,14 +426,20 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
         print("[upgrade] --print-only: 未写入文件")
         return 0
     for rel in to_update:
-        src = _ROOT / rel
         dst = target / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(src.read_bytes())
+        dst.write_bytes(source_bytes(rel))
     # 基线始终记录模板源文件哈希（不是磁盘实际哈希）：
     # 被保留的本地修改不会变成“新模板基线”，下次升级仍会被判为冲突。
-    new_files = {rel: _sha256_bytes((_ROOT / rel).read_bytes()) for rel in rels}
-    meta = {"template_version": TEMPLATE_VERSION, "files": new_files}
+    new_files = {rel: _sha256_bytes(source_bytes(rel)) for rel in rels}
+    meta = {
+        "schema_version": 1,
+        "template_version": TEMPLATE_VERSION,
+        "app": app,
+        "config_name": config_name,
+        "options": {"include_tests": include_tests, "include_ci": include_ci},
+        "files": new_files,
+    }
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", "utf-8")
     parts = [f"已升级到模板 {TEMPLATE_VERSION}"]
     if kept:
@@ -377,6 +472,8 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--config-prefix", default=None,
                     help="可选通道前缀，如 beta：生成 autoupdate-beta.json / autoupdate_config_beta.py / AUTOUPDATE_BETA.md")
     ap.add_argument("--no-tests", action="store_true", help="不复制 tests/examples/self_test（已有工程可减少冲突）")
+    ap.add_argument("--with-ci", action="store_true",
+                    help="同时生成 .github/workflows/ci.yml、pyproject.toml、SECURITY.md、README.md 工程骨架")
     ap.add_argument("--upgrade", action="store_true", help="升级目标工程内未修改的模板文件（需存在 .autoupdate-template.json）")
     args = ap.parse_args(argv)
 
@@ -390,7 +487,10 @@ def main(argv: list | None = None) -> int:
                                print_only=args.print_only)
 
     app = _validate(args.app, _APP_RE, "--app")
-    exe = _validate(args.exe or f"{app}.exe", _EXE_RE, "--exe")
+    try:
+        exe = validate_exe_name(args.exe or f"{app}.exe", "--exe")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     version = str(args.version).strip().lstrip("vV")
     if not VERSION_RE.match(version):
         raise SystemExit(f"非法的 --version: {args.version!r}")
@@ -438,6 +538,9 @@ def main(argv: list | None = None) -> int:
         guide_name: _render_guide(app, exe, version, github_repo, gitee_repo, branch, manifest_name,
                                  config_name, client_name).encode("utf-8"),
     }
+    if args.with_ci:
+        for rel, text in _render_scaffold(app, config_name).items():
+            generated[rel] = text.encode("utf-8")
 
     copies: list[tuple[Path, Path]] = []
     if args.target:
@@ -464,9 +567,17 @@ def main(argv: list | None = None) -> int:
     existing_gi = gitignore_path.read_text("utf-8") if gitignore_path.is_file() else ""
     new_gi, gi_changed = _merge_gitignore(existing_gi)
     meta_path = target / ".autoupdate-template.json"
+    meta_files = {rel: _sha256_bytes((_ROOT / rel).read_bytes()) for rel in _copy_plan(not args.no_tests)}
+    if args.with_ci:
+        meta_files.update({rel: _sha256_bytes(data) for rel, data in generated.items()
+                           if rel in _render_scaffold(app, config_name)})
     meta = {
+        "schema_version": 1,
         "template_version": TEMPLATE_VERSION,
-        "files": {rel: _sha256_bytes((_ROOT / rel).read_bytes()) for rel in _copy_plan(not args.no_tests)},
+        "app": app,
+        "config_name": config_name,
+        "options": {"include_tests": not args.no_tests, "include_ci": bool(args.with_ci)},
+        "files": meta_files,
     }
     meta_bytes = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
