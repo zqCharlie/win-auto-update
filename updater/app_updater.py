@@ -188,7 +188,7 @@ class AutoUpdater:
         self.exe_name = exe_name or self.exe_path.name
 
         local = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or tempfile.gettempdir()
-        safe_name = "".join(c if (c.isalnum() or c in "-_..") else "_" for c in app_name).strip("_") or "app"
+        safe_name = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in app_name).strip("_") or "app"
         self.work_dir = Path(local) / "AppUpdater" / safe_name
         self.state_file = self.work_dir / "state.json"
 
