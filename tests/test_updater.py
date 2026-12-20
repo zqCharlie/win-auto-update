@@ -5,9 +5,11 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -416,22 +418,42 @@ class LockAndCleanupTests(UpdaterTestBase):
 class ConcurrentProbeTests(UpdaterTestBase):
     def test_slow_source_does_not_block_total_budget(self):
         self.write_manifest(self.build_release()[0])
-        fifo = self.tmp / "blocking.json"
-        os.mkfifo(str(fifo))
-        u = self.make_updater(manifest_path=self.src / "latest.json", check_budget=0.4, source_timeout=5)
-        u.manifest_urls = [str(fifo), str(self.src / "latest.json")]
-        t0 = time.time()
-        m = u.check(force=True)
-        elapsed = time.time() - t0
-        self.assertIsNotNone(m)
-        self.assertLess(elapsed, 3.0)
-        # 释放阻塞的探测线程，避免测试进程退出时被非守护线程挂住
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                time.sleep(2.0)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        slow_url = f"http://127.0.0.1:{server.server_address[1]}/blocking.json"
         try:
-            with open(fifo, "wb") as f:
-                f.write(b"{}")
-        except OSError:
-            pass
-        time.sleep(0.2)
+            u = self.make_updater(
+                manifest_path=self.src / "latest.json",
+                check_budget=0.4,
+                source_timeout=5,
+                allow_insecure_http=True,
+            )
+            u.manifest_urls = [slow_url, str(self.src / "latest.json")]
+            t0 = time.time()
+            m = u.check(force=True)
+            elapsed = time.time() - t0
+            self.assertIsNotNone(m)
+            self.assertLess(elapsed, 3.0)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
