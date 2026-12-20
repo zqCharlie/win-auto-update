@@ -14,7 +14,7 @@
     from app_updater import AutoUpdater, UpdateError, UpdateCancelled
 
     updater = AutoUpdater(
-        app_name="MyApp",
+        app_name="YourApp",
         current_version="1.2.0",
         manifest_urls=[
             "https://gitee.com/<owner>/<repo>/raw/main/update/latest.json",
