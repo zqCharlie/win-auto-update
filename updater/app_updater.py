@@ -1,55 +1,85 @@
 # -*- coding: utf-8 -*-
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.2.0。
 
-思路：把更新包 zip 和一个 latest.json 放在任意「静态可读」的位置
-（GitHub / Gitee 的 Release、对象存储 OSS/COS、公司共享盘、甚至本地目录），
-exe 自己完成：检查 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 由批处理脚本
-替换文件 -> 重新启动。无需任何后端服务。
+流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
+（备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
+
+安全默认值：
+- 远程更新源只允许 https；
+- manifest 默认必须带 Ed25519 签名并在客户端用内置公钥验签（allow_unsigned=True 仅供本地测试）；
+- sha256 必填且必须是 64 位十六进制；
+- version / app_name / exe_name 白名单校验，解压限制条目数、总大小，拒绝路径穿越与符号链接；
+- 本地目录 / file:// / UNC / http 需要显式开启 allow_local_sources / allow_insecure_http。
 
 用法（主程序里）：
-    from app_updater import AutoUpdater
-
-支持多数据源（如 Gitee 主源 + GitHub 备源），按顺序询问、取最高版本、失败自动跳过：
+    from app_updater import AutoUpdater, UpdateError, UpdateCancelled
 
     updater = AutoUpdater(
         app_name="MyApp",
         current_version="1.2.0",
         manifest_urls=[
-            "https://gitee.com/<gitee-user>/<repo>/raw/main/update/latest.json",
-            "https://github.com/<user>/<repo>/releases/latest/download/latest.json",
+            "https://gitee.com/<owner>/<repo>/raw/main/update/latest.json",
+            "https://github.com/<owner>/<repo>/releases/latest/download/latest.json",
         ],
+        trusted_keys={"<key_id>": "<64位十六进制Ed25519公钥>"},
         log=print,
     )
-    updater.cleanup()                      # 每次启动调用：清理上一轮残留
-    manifest = updater.check()             # 有新版返回 dict，否则 None（不抛异常）
+    result = updater.consume_update_result()   # 上次替换结果（首次/升级后提示用）
+    updater.cleanup()
+    manifest = updater.check()                 # 有新版返回 dict，否则 None（不抛异常）
     if manifest:
-        updater.download(progress=...)     # 可选进度回调，返回 False 可取消
+        updater.download(progress=...)         # 返回 False 可取消
         updater.extract()
-        updater.install()                  # 启动替换脚本后，主程序必须马上 sys.exit(0)
+        updater.install()                      # 启动替换脚本后，主程序必须马上退出
 
-或者一步到位：
-    updater.download_and_install()         # 内部 = download + extract + install
-
-依赖：仅 Python 标准库（3.8+），适用于 PyInstaller onefile 和 onedir。
+依赖：仅 Python 标准库（3.10+），适用于 PyInstaller onefile 和 onedir。
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import locale
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
-__all__ = ["AutoUpdater", "UpdateError", "UpdateCancelled", "parse_version", "render_apply_bat"]
+__version__ = "1.2.0"
+
+__all__ = [
+    "AutoUpdater",
+    "UpdateError",
+    "UpdateCancelled",
+    "parse_version",
+    "render_apply_bat",
+    "ed25519_verify",
+    "ed25519_sign",
+    "ed25519_publickey",
+    "public_key_id",
+    "canonical_manifest_bytes",
+    "VERSION_RE",
+    "__version__",
+]
+
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_MANIFEST_BYTES = 1024 * 1024  # 1 MiB
+_DEFAULT_MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_DEFAULT_MAX_EXTRACT_ENTRIES = 20000
 
 
 class UpdateError(RuntimeError):
@@ -61,9 +91,9 @@ class UpdateCancelled(UpdateError):
 
 
 def parse_version(version: str) -> tuple:
-    """把 'v1.2.3' / '1.2.3-beta' 这类版本号转成 (1, 2, 3)，用于比较大小。"""
+    """把 '1.2.3' / 'v1.2.3-beta' 这类版本号转成 3 段整数元组，用于比较大小。"""
     parts = []
-    for token in str(version).strip().lstrip("vV").replace("-", ".").split("."):
+    for token in str(version).strip().lstrip("vV").replace("-", ".").replace("+", ".").split("."):
         digits = ""
         for ch in token:
             if ch.isdigit():
@@ -79,17 +109,151 @@ def parse_version(version: str) -> tuple:
 
 
 # ---------------------------------------------------------------------------
+# 纯 Python Ed25519（RFC 8032）签名 / 验签，零第三方依赖。
+# 客户端只做验签；发布端 tools/make_release.py 复用同一实现做签名。
+# ---------------------------------------------------------------------------
+_Q = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _Q - 2, _Q)) % _Q
+_I = pow(2, (_Q - 1) // 4, _Q)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _Q - 2, _Q) % _Q
+    x = pow(xx, (_Q + 3) // 8, _Q)
+    if (x * x - xx) % _Q != 0:
+        x = (x * _I) % _Q
+    if (x * x - xx) % _Q != 0:
+        raise ValueError("invalid Ed25519 point")
+    if x % 2 != 0:
+        x = _Q - x
+    return x
+
+
+_BY = (4 * pow(5, _Q - 2, _Q)) % _Q
+_BX = _ed_xrecover(_BY)
+_B = (_BX, _BY)  # 基点
+
+
+def _ed_add(P: tuple, Q: tuple) -> tuple:
+    x1, y1 = P
+    x2, y2 = Q
+    x1x2 = x1 * x2 % _Q
+    y1y2 = y1 * y2 % _Q
+    den1 = pow((1 + _D * x1x2 * y1y2) % _Q, _Q - 2, _Q)
+    den2 = pow((1 - _D * x1x2 * y1y2) % _Q, _Q - 2, _Q)
+    x3 = (x1 * y2 + x2 * y1) * den1 % _Q
+    y3 = (y1y2 + x1x2) * den2 % _Q
+    return (x3, y3)
+
+
+def _ed_scalar_mult(P: tuple, e: int) -> tuple:
+    R = (0, 1)
+    Q = P
+    while e > 0:
+        if e & 1:
+            R = _ed_add(R, Q)
+        Q = _ed_add(Q, Q)
+        e >>= 1
+    return R
+
+
+def _ed_encode(P: tuple) -> bytes:
+    x, y = P
+    val = (y % _Q) | ((x & 1) << 255)
+    return val.to_bytes(32, "little")
+
+
+def _ed_decode(s: bytes) -> tuple:
+    if len(s) != 32:
+        raise ValueError("invalid Ed25519 point length")
+    val = int.from_bytes(s, "little")
+    sign = val >> 255
+    y = val & ((1 << 255) - 1)
+    if y >= _Q:
+        raise ValueError("invalid Ed25519 y coordinate")
+    x = _ed_xrecover(y)
+    if (x & 1) != sign:
+        x = _Q - x
+    return (x, y)
+
+
+def _ed_clamp(h: bytes) -> int:
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a
+
+
+def ed25519_publickey(seed: bytes) -> bytes:
+    """由 32 字节私钥种子派生 32 字节公钥。"""
+    if len(seed) != 32:
+        raise ValueError("Ed25519 私钥种子必须是 32 字节")
+    a = _ed_clamp(hashlib.sha512(seed).digest())
+    return _ed_encode(_ed_scalar_mult(_B, a))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    """用 32 字节私钥种子生成 64 字节签名（发布端使用）。"""
+    if len(seed) != 32:
+        raise ValueError("Ed25519 私钥种子必须是 32 字节")
+    h = hashlib.sha512(seed).digest()
+    a = _ed_clamp(h)
+    prefix = h[32:]
+    pub = _ed_encode(_ed_scalar_mult(_B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _L
+    R = _ed_encode(_ed_scalar_mult(_B, r))
+    k = int.from_bytes(hashlib.sha512(R + pub + message).digest(), "little") % _L
+    S = (r + k * a) % _L
+    return R + S.to_bytes(32, "little")
+
+
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """校验 Ed25519 签名；任何格式错误/校验失败都返回 False。"""
+    try:
+        if len(public_key) != 32 or len(signature) != 64:
+            return False
+        S = int.from_bytes(signature[32:], "little")
+        if S >= _L:
+            return False
+        A = _ed_decode(public_key)
+        R = _ed_decode(signature[:32])
+        k = int.from_bytes(hashlib.sha512(signature[:32] + public_key + message).digest(), "little") % _L
+        lhs = _ed_scalar_mult(_B, S)
+        rhs = _ed_add(R, _ed_scalar_mult(A, k))
+        return _ed_encode(lhs) == _ed_encode(rhs)
+    except Exception:
+        return False
+
+
+def public_key_id(pubkey: bytes) -> str:
+    """公钥短指纹（16 位十六进制），用于 manifest.key_id。"""
+    return hashlib.sha256(pubkey).hexdigest()[:16]
+
+
+def canonical_manifest_bytes(manifest: Mapping) -> bytes:
+    """签名覆盖的规范化字节：除 signature / key_id / source 外的所有字段。"""
+    payload = {k: v for k, v in dict(manifest).items() if k not in ("signature", "key_id", "source")}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
 # 替换脚本（批处理）
-# 主程序退出后由 cmd 执行：等进程消失 -> robocopy 覆盖 -> 启动新版 -> 自删。
-# 模板只含 ASCII 与占位符，路径在运行时由 render_apply_bat 填入。
+# 主程序退出后由 cmd 执行：等进程消失 -> 备份 -> robocopy 覆盖 -> 成功启动新版 /
+# 失败回滚旧版 -> 写 update_result.txt -> 自删。模板只含 ASCII 与占位符。
 # ---------------------------------------------------------------------------
 _APPLY_BAT = r"""@echo off
 setlocal
 set "APPDIR={app_dir}"
 set "STAGING={staging}"
+set "BACKUP={backup}"
 set "PID={pid}"
 set "EXENAME={exe_name}"
 set "AUTOSTART={autostart}"
+set "LOG={log}"
+set "RESULT={result}"
+set "FROMVER={from_version}"
+set "TOVER={to_version}"
 
 rem ---- 1) wait until the old process has exited (max ~60s) ----
 set "TRIES=0"
@@ -98,27 +262,48 @@ set "RUNNING="
 for /f "tokens=2 delims=," %%a in ('tasklist /FI "PID eq %PID%" /NH /FO CSV 2^>nul') do (
   if "%%~a"=="%PID%" set "RUNNING=1"
 )
-if not defined RUNNING goto apply
+if not defined RUNNING goto backup
 set /a TRIES+=1
-if %TRIES% GEQ 60 goto apply
+if %TRIES% GEQ 60 goto backup
 ping -n 1 -w 200 127.0.0.1 >nul
 goto wait
 
-:apply
-rem ---- 2) copy new files over the app dir (retry up to 10 rounds) ----
+:backup
+rem ---- 2) backup current install dir (must succeed) ----
+if exist "%BACKUP%" rmdir /s /q "%BACKUP%"
+robocopy "%APPDIR%" "%BACKUP%" /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
+if errorlevel 8 goto backup_failed
+
+rem ---- 3) copy staging over app dir (retry up to 10 rounds) ----
 set "N=0"
 :copy
-robocopy "%STAGING%" "%APPDIR%" /E /PURGE /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
-if not errorlevel 8 goto done
+robocopy "%STAGING%" "%APPDIR%" /E /PURGE /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
+set "RC=%ERRORLEVEL%"
+if %RC% LSS 8 if exist "%APPDIR%\%EXENAME%" goto ok
 set /a N+=1
-if %N% GEQ 10 goto done
+if %N% GEQ 10 goto rollback
 ping -n 2 -w 200 127.0.0.1 >nul
 goto copy
 
-:done
-rem ---- 3) start the new version ----
+:ok
+(echo status=ok& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo time=%DATE% %TIME%) > "%RESULT%"
 if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
-rem ---- 4) delete this script itself ----
+goto end
+
+:backup_failed
+set "RC=%ERRORLEVEL%"
+(echo status=backup_failed& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo time=%DATE% %TIME%) > "%RESULT%"
+goto end
+
+:rollback
+rem ---- 4) copy failed: roll back from backup, never start the new exe ----
+robocopy "%BACKUP%" "%APPDIR%" /E /PURGE /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
+set "RRC=%ERRORLEVEL%"
+if %RRC% LSS 8 (echo status=rolled_back& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo rollback_rc=%RRC%& echo time=%DATE% %TIME%) > "%RESULT%"
+if %RRC% GEQ 8 (echo status=rollback_failed& echo from=%FROMVER%& echo to=%TOVER%& echo rc=%RC%& echo rollback_rc=%RRC%& echo time=%DATE% %TIME%) > "%RESULT%"
+goto end
+
+:end
 (goto) 2>nul & del "%~f0"
 """
 
@@ -128,14 +313,31 @@ def _bat_escape(value: str) -> str:
     return str(value).replace("%", "%%")
 
 
-def render_apply_bat(app_dir: str, staging: str, pid: int, exe_name: str, autostart: bool = True) -> str:
-    """生成替换脚本内容（\n 换行）。路径可含中文、空格。"""
+def render_apply_bat(
+    app_dir: str,
+    staging: str,
+    pid: int,
+    exe_name: str,
+    autostart: bool = True,
+    *,
+    backup: str = "",
+    work_dir: str = "",
+    from_version: str = "",
+    to_version: str = "",
+) -> str:
+    """生成替换脚本内容（CRLF 换行）。路径可含中文、空格。"""
+    work = work_dir or staging
     text = _APPLY_BAT.format(
         app_dir=_bat_escape(app_dir),
         staging=_bat_escape(staging),
+        backup=_bat_escape(backup or str(Path(work) / "backup")),
         pid=int(pid),
         exe_name=_bat_escape(exe_name),
         autostart="1" if autostart else "0",
+        log=_bat_escape(str(Path(work) / "apply.log")),
+        result=_bat_escape(str(Path(work) / "update_result.txt")),
+        from_version=_bat_escape(from_version),
+        to_version=_bat_escape(to_version),
     )
     return text.replace("\r\n", "\n").replace("\n", "\r\n")
 
@@ -151,6 +353,93 @@ def _write_bat(path: Path, text: str) -> None:
     path.write_bytes(data)
 
 
+def _redact(url: str) -> str:
+    """日志 / 状态里脱敏 URL：去掉 userinfo、query、fragment，只留 scheme+host+path。"""
+    try:
+        sp = urllib.parse.urlsplit(str(url))
+    except Exception:
+        return "<invalid-url>"
+    if sp.scheme.lower() in ("http", "https"):
+        host = sp.hostname or ""
+        if sp.port:
+            host += f":{sp.port}"
+        return urllib.parse.urlunsplit((sp.scheme, host, sp.path, "", ""))
+    if sp.scheme.lower() == "file":
+        return "file://" + sp.path
+    return str(url)
+
+
+def _safe_token(value: str, kind: str = "value") -> str:
+    """校验文件路径片段（app_name / exe_name 等）不含目录分隔符与 ..。"""
+    value = str(value)
+    if not value or value in (".", "..") or any(ch in value for ch in '/\\:*?"<>|\0'):
+        raise ValueError(f"非法的 {kind}: {value!r}")
+    return value
+
+
+def _normalize_error(exc: BaseException, context: str) -> UpdateError:
+    if isinstance(exc, UpdateError):
+        return exc
+    return UpdateError(f"{context}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# 单实例锁（防止两个客户端同时下载/替换）
+# ---------------------------------------------------------------------------
+_held_locks: list = []
+
+
+class _InstanceLock:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fh = None
+
+    def acquire(self) -> "_InstanceLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+b")
+        try:
+            fh.seek(0)
+            if fh.tell() == 0 and fh.seek(0, os.SEEK_END) == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fh.close()
+            raise UpdateError("已有另一个更新进程在运行，请稍后再试") from exc
+        self._fh = fh
+        _held_locks.append(self)
+        return self
+
+    def release(self) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "_InstanceLock":
+        return self.acquire()
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+@atexit.register
+def _release_all_locks() -> None:
+    for lock in list(_held_locks):
+        lock.release()
+
+
 class AutoUpdater:
     def __init__(
         self,
@@ -163,9 +452,21 @@ class AutoUpdater:
         check_interval: int = 24 * 3600,
         timeout: int = 15,
         log: Optional[Callable[[str], None]] = None,
+        trusted_keys: Optional[Mapping[str, str]] = None,
+        allow_unsigned: bool = False,
+        allow_insecure_http: bool = False,
+        allow_local_sources: bool = False,
+        source_timeout: float = 5.0,
+        check_budget: float = 8.0,
+        max_manifest_size: int = _MAX_MANIFEST_BYTES,
+        max_extract_size: int = _DEFAULT_MAX_EXTRACT_BYTES,
+        max_extract_entries: int = _DEFAULT_MAX_EXTRACT_ENTRIES,
+        exe_verifier: Optional[Callable[[Path], None]] = None,
     ) -> None:
-        self.app_name = app_name
-        self.current_version = current_version
+        self.app_name = str(app_name)
+        _safe_token(self.app_name, "app_name")
+        self.current_version = str(current_version)
+        self._version_tuple = parse_version(self.current_version)
 
         # 数据源可以是单个 manifest_url，也可以是多源 manifest_urls；去重并保持顺序
         sources = []
@@ -180,47 +481,107 @@ class AutoUpdater:
         self._manifest_base = sources[0]  # 当前 manifest 实际来自哪个源（用于解析相对 url）
         self.check_interval = check_interval
         self.timeout = timeout
+        self.source_timeout = source_timeout
+        self.check_budget = check_budget
+        self.max_manifest_size = max_manifest_size
+        self.max_extract_size = max_extract_size
+        self.max_extract_entries = max_extract_entries
         self._log = log or (lambda _msg: None)
+
+        # 信任链配置：默认必须提供公钥；未签名仅允许显式 allow_unsigned=True（本地测试）
+        self.trusted_keys = {str(k): str(v).strip().lower() for k, v in (trusted_keys or {}).items()}
+        self.allow_unsigned = bool(allow_unsigned)
+        if not self.trusted_keys and not self.allow_unsigned:
+            raise ValueError(
+                "必须配置 trusted_keys（Ed25519 公钥映射）或在本地测试时显式传入 allow_unsigned=True"
+            )
+        self.allow_insecure_http = bool(allow_insecure_http)
+        self.allow_local_sources = bool(allow_local_sources)
+        self.exe_verifier = exe_verifier
 
         # 打包后 sys.executable 就是 exe 自身的绝对路径（onefile / onedir 都一样）
         self.exe_path = Path(sys.executable).resolve()
         self.app_dir = self.exe_path.parent
         self.exe_name = exe_name or self.exe_path.name
+        _safe_token(self.exe_name, "exe_name")
 
         local = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or tempfile.gettempdir()
-        safe_name = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in app_name).strip("_") or "app"
-        self.work_dir = Path(local) / "AppUpdater" / safe_name
+        self._safe_name = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in self.app_name).strip("_") or "app"
+        self.work_dir = Path(local) / "AppUpdater" / self._safe_name
         self.state_file = self.work_dir / "state.json"
+        self.backup_dir = self.work_dir / "backup"
+        self.result_file = self.work_dir / "update_result.txt"
+        self.log_file = self.work_dir / "apply.log"
+        self.lock_file = self.work_dir / "instance.lock"
 
         self._manifest: Optional[dict] = None
         self._zip_path: Optional[Path] = None
+        self._lock = threading.RLock()
+        self._instance_lock: Optional[_InstanceLock] = None
 
     # ------------------------------------------------------------------ 基础
-    def _resolve(self, url: str) -> str:
-        """把 latest.json 里的 url 解析为完整地址（支持相对路径）。"""
-        url = str(url).strip()
-        scheme = urllib.parse.urlsplit(url).scheme.lower()
-        if scheme in ("http", "https", "file") or url.startswith("\\\\") or (len(url) > 1 and url[1] == ":"):
-            return url
-        base = self._manifest_base or self.manifest_url
-        if urllib.parse.urlsplit(base).scheme.lower() in ("http", "https", "file"):
-            return urllib.parse.urljoin(base, url)
-        return str(Path(base).parent / url)
+    def _emit(self, msg: str) -> None:
+        """日志回调隔离：回调自身抛异常不影响更新流程。"""
+        try:
+            self._log(msg)
+        except Exception:
+            pass
 
-    def _open_url(self, url: str, timeout: Optional[int] = None):
-        """打开更新源，返回 (二进制流, 总字节数或 0)。支持 http(s) / file:// / UNC 共享盘 / 本地路径。"""
+    def _validate_url_policy(self, url: str, base_url: Optional[str] = None) -> None:
+        scheme = urllib.parse.urlsplit(str(url)).scheme.lower()
+        if scheme == "https":
+            return
+        if scheme == "http":
+            if not self.allow_insecure_http:
+                raise UpdateError("只允许 https 更新源（本地自测请显式 allow_insecure_http=True）")
+            if base_url and urllib.parse.urlsplit(base_url).scheme.lower() == "https":
+                raise UpdateError("拒绝从 https manifest 降级到 http 地址")
+            return
+        # 本地路径 / file:// / UNC / 盘符
+        if not self.allow_local_sources:
+            raise UpdateError("不允许本地/文件更新源（内网或自测请显式 allow_local_sources=True）")
+
+    def _resolve(self, url: str, *, for_manifest: bool = False) -> str:
+        """把 latest.json 里的 url 解析为完整地址并做协议策略校验。"""
+        url = str(url).strip()
+        if not url:
+            raise UpdateError("manifest 缺少 url")
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        is_abs = scheme in ("http", "https", "file") or url.startswith("\\\\") or (
+            len(url) > 1 and url[1] == ":"
+        )
+        base = self._manifest_base or self.manifest_url
+        base_scheme = urllib.parse.urlsplit(base).scheme.lower()
+        if is_abs:
+            resolved = url
+        elif base_scheme in ("http", "https", "file"):
+            resolved = urllib.parse.urljoin(base, url)
+        else:
+            base_dir = Path(base).expanduser().resolve().parent
+            candidate = (base_dir / url).resolve()
+            if candidate != base_dir and base_dir not in candidate.parents:
+                raise UpdateError(f"相对 url 越出了本地更新源目录: {url}")
+            resolved = str(candidate)
+        self._validate_url_policy(resolved, base_url=None if for_manifest else base)
+        return resolved
+
+    def _open_url(self, url: str, timeout: Optional[float] = None):
+        """打开更新源，返回 (二进制流, 总字节数或 0)。支持 https / http / file / UNC / 本地路径。"""
         scheme = urllib.parse.urlsplit(url).scheme.lower()
         if scheme in ("http", "https"):
             req = urllib.request.Request(
                 url,
                 headers={
-                    "User-Agent": f"{self.app_name}/{self.current_version}",
+                    "User-Agent": f"{self.app_name}/{self.current_version} app_updater/{__version__}",
                     "Cache-Control": "no-cache",
                     "Pragma": "no-cache",
                 },
             )
             resp = urllib.request.urlopen(req, timeout=timeout or self.timeout)
-            total = int(resp.headers.get("Content-Length") or 0)
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
             return resp, total
         if scheme == "file":
             sp = urllib.parse.urlsplit(url)
@@ -228,9 +589,7 @@ class AutoUpdater:
             if sp.netloc and sp.netloc.lower() != "localhost":
                 local = "//" + sp.netloc + local
             local = urllib.request.url2pathname(local)
-        elif len(scheme) == 1:  # Windows 盘符 C:\...
-            local = url
-        else:  # UNC \\server\share\... 或普通本地路径
+        else:  # Windows 盘符 C:\... / UNC \\server\share\... / 普通本地路径
             local = url
         p = Path(local)
         return open(p, "rb"), p.stat().st_size
@@ -245,117 +604,259 @@ class AutoUpdater:
     def _save_state(self, state: dict) -> None:
         try:
             self.work_dir.mkdir(parents=True, exist_ok=True)
-            self.state_file.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+            tmp = self.state_file.with_name(f".state.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+            os.replace(tmp, self.state_file)
         except OSError:
-            pass
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ 校验 / 验签
+    def _verify_signature(self, manifest: dict) -> None:
+        sig = manifest.get("signature")
+        kid = manifest.get("key_id")
+        if not sig and not kid:
+            if self.allow_unsigned:
+                self._emit("[update] 警告: 使用未签名 manifest（allow_unsigned=True，仅限测试）")
+                return
+            raise UpdateError("manifest 未签名（缺少 signature / key_id）")
+        if not isinstance(sig, str) or not isinstance(kid, str) or not sig or not kid:
+            raise UpdateError("manifest 的 signature / key_id 不合法")
+        if not self.trusted_keys:
+            raise UpdateError("未配置 trusted_keys，无法验证 manifest 签名")
+        pub_hex = self.trusted_keys.get(kid)
+        if not pub_hex:
+            raise UpdateError(f"未知的签名 key_id: {kid}")
+        try:
+            pub = bytes.fromhex(pub_hex)
+            signature = bytes.fromhex(sig)
+        except ValueError as exc:
+            raise UpdateError("签名或公钥不是合法的十六进制") from exc
+        if not ed25519_verify(pub, canonical_manifest_bytes(manifest), signature):
+            raise UpdateError("manifest 签名校验失败（内容被篡改或签名不匹配）")
+
+    @staticmethod
+    def _validate_manifest(manifest: dict) -> None:
+        if not isinstance(manifest, dict):
+            raise UpdateError("latest.json 格式不正确")
+        version = manifest.get("version")
+        if not isinstance(version, str) or not VERSION_RE.match(version.strip()):
+            raise UpdateError(f"manifest version 不合法: {version!r}")
+        manifest["version"] = version.strip()
+        url = manifest.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise UpdateError("manifest 缺少 url")
+        sha = manifest.get("sha256")
+        if not isinstance(sha, str) or not _SHA256_RE.match(sha.strip().lower()):
+            raise UpdateError("manifest 缺少合法的 sha256（必须是 64 位十六进制）")
+        manifest["sha256"] = sha.strip().lower()
+        if "size" in manifest and manifest["size"] is not None:
+            if not isinstance(manifest["size"], int) or isinstance(manifest["size"], bool) or manifest["size"] < 0:
+                raise UpdateError("manifest 的 size 不合法")
+        if "exe" in manifest and manifest["exe"] is not None:
+            exe = manifest["exe"]
+            if not isinstance(exe, str):
+                raise UpdateError("manifest 的 exe 不合法")
+            try:
+                _safe_token(exe, "manifest.exe")
+            except ValueError as exc:
+                raise UpdateError(str(exc)) from exc
+        if "min_version" in manifest and manifest["min_version"] is not None:
+            mv = manifest["min_version"]
+            if not isinstance(mv, str) or not VERSION_RE.match(mv.strip()):
+                raise UpdateError(f"manifest 的 min_version 不合法: {mv!r}")
+        if "notes" in manifest and manifest["notes"] is not None and not isinstance(manifest["notes"], str):
+            raise UpdateError("manifest 的 notes 不合法")
+        if "mandatory" in manifest and manifest["mandatory"] is not None and not isinstance(manifest["mandatory"], bool):
+            raise UpdateError("manifest 的 mandatory 不合法")
 
     # ------------------------------------------------------------------ 检查
     def _fetch_manifest(self, source: str) -> dict:
-        stream, _ = self._open_url(source)
+        self._validate_url_policy(source)
         try:
-            raw = stream.read()
+            stream, _ = self._open_url(source, timeout=self.source_timeout)
+        except Exception as exc:
+            raise _normalize_error(exc, "无法连接更新源") from exc
+        try:
+            raw = stream.read(self.max_manifest_size + 1)
+        except Exception as exc:
+            raise _normalize_error(exc, "读取 manifest 失败") from exc
         finally:
-            stream.close()
-        manifest = json.loads(raw.decode("utf-8-sig"))
-        if not isinstance(manifest, dict) or not manifest.get("version") or not manifest.get("url"):
-            raise ValueError("latest.json 格式不正确")
+            try:
+                stream.close()
+            except Exception:
+                pass
+        if len(raw) > self.max_manifest_size:
+            raise UpdateError(f"manifest 超过大小上限（{self.max_manifest_size} 字节）")
+        try:
+            manifest = json.loads(raw.decode("utf-8-sig"))
+        except Exception as exc:
+            raise UpdateError(f"manifest 不是合法 JSON: {exc}") from exc
+        self._validate_manifest(manifest or {})
+        self._verify_signature(manifest)
         return manifest
+
+    def _probe_source(self, source: str):
+        try:
+            manifest = self._fetch_manifest(source)
+            return manifest, None
+        except Exception as exc:
+            return None, str(exc)
 
     def check(self, *, force: bool = False) -> Optional[dict]:
-        """检查更新。有新版本返回 manifest 字典；否则返回 None。不抛异常。
+        """并发检查全部更新源，取已返回结果中版本最高者。不抛异常。
 
-        多数据源行为：
-        - 逐个询问 manifest_urls 中的所有源（上次可用的源优先），取版本号最高的结果；
-          这样某个镜像同步滞后时，不会盖住另一个源上更新的版本；
-        - 某个源失败（断网/超时/404/格式错误）只记日志并跳过，不影响其它源；
-        - 全部源都失败：返回 None，且不更新节流时间（下次启动会再试）；
-        - 只要有一个源成功：记住它（state.preferred_source），下次优先请求它；
-        - 返回的 manifest 里的相对 url 会相对于「提供该 manifest 的源」解析。
-
-        默认按 check_interval（24h）节流；force=True 立即重新检查（例如用户点了「检查更新」）。
+        - 按配置顺序并发探测（上次成功的源优先调度），单源超时 source_timeout，总预算 check_budget；
+        - 任一源失败（断网/超时/404/签名校验失败/格式错误）只记脱敏日志并跳过；
+        - 全部源都失败：返回 None 且不更新节流时间；
+        - 成功则原子写入 last_check 与 preferred_index（不落任何 URL / query 凭据）。
         """
-        state = self._load_state()
-        now = time.time()
-        if not force:
-            try:
-                if now - float(state.get("last_check", 0) or 0) < self.check_interval:
+        with self._lock:
+            state = self._load_state()
+            now = time.time()
+            if not force:
+                try:
+                    last = float(state.get("last_check", 0) or 0)
+                except (TypeError, ValueError):
+                    last = 0.0
+                delta = now - last
+                # 只有 0 <= delta < interval 才节流；时间回拨（delta < 0）时重新检查而不是长期跳过
+                if 0 <= delta < self.check_interval:
                     return None
-            except (TypeError, ValueError):
-                pass
 
-        preferred = state.get("preferred_source")
-        ordered = ([preferred] if preferred in self.manifest_urls else []) + [
-            u for u in self.manifest_urls if u != preferred
-        ]
+            pref = state.get("preferred_index")
+            order = list(range(len(self.manifest_urls)))
+            if isinstance(pref, int) and not isinstance(pref, bool) and 0 <= pref < len(order):
+                order.remove(pref)
+                order.insert(0, pref)
 
-        best = None   # (version_tuple, manifest, source)
-        first_ok = None
-        for source in ordered:
+            results: dict = {}
+            executor = ThreadPoolExecutor(max_workers=min(4, len(order)), thread_name_prefix="update-probe")
+            futures = {
+                executor.submit(self._probe_source, self.manifest_urls[idx]): idx for idx in order
+            }
             try:
-                manifest = self._fetch_manifest(source)
-            except Exception as exc:
-                self._log(f"[update] 更新源不可用: {source} ({exc})")
-                continue
-            if first_ok is None:
-                first_ok = source
-            ver = parse_version(str(manifest["version"]))
-            if best is None or ver > best[0]:
-                best = (ver, manifest, source)
+                done, _not_done = wait(list(futures.keys()), timeout=self.check_budget)
+            finally:
+                for fut in futures:
+                    fut.cancel()
+                executor.shutdown(wait=False, cancel_futures=True)
 
-        if best is None:
-            self._log("[update] 所有更新源都不可用")
-            return None
+            best_idx = None
+            best = None          # (version_tuple, manifest)
+            first_ok_idx = None
+            for fut in futures:  # 按探测顺序（而非完成顺序）处理，结果确定
+                idx = futures[fut]
+                source = self.manifest_urls[idx]
+                if fut in done:
+                    manifest, err = fut.result()
+                else:
+                    manifest, err = None, "探测超时"
+                results[idx] = manifest
+                if err is not None:
+                    self._emit(f"[update] 更新源不可用: {_redact(source)} ({err})")
+                    continue
+                if first_ok_idx is None:
+                    first_ok_idx = idx
+                ver = parse_version(manifest["version"])
+                if best is None or ver > best[0]:
+                    best = (ver, manifest)
+                    best_idx = idx
 
-        ver, manifest, source = best
-        is_newer = ver > parse_version(self.current_version)
+            if best is None or best_idx is None:
+                self._emit("[update] 所有更新源都不可用")
+                return None
 
-        # 只有至少一个源成功才记时间；全部失败时下次启动会再试
-        state["last_check"] = now
-        state["preferred_source"] = source if is_newer else first_ok
-        self._save_state(state)
+            ver, manifest = best
+            is_newer = ver > self._version_tuple
+            source = self.manifest_urls[best_idx]
 
-        if not is_newer:
-            return None
+            state["last_check"] = now
+            state["preferred_index"] = best_idx if is_newer else first_ok_idx
+            # 清理旧版遗留的完整 URL 状态字段，避免泄露签名 query
+            state.pop("preferred_source", None)
+            self._save_state(state)
 
-        min_version = manifest.get("min_version")
-        if min_version and parse_version(self.current_version) < parse_version(str(min_version)):
-            manifest["mandatory"] = True  # 当前版本太旧，必须更新
-        manifest["source"] = source      # 记录来源，便于日志/排查
-        self._manifest = manifest
-        self._manifest_base = source     # 相对 url 按提供该 manifest 的源解析
-        return manifest
+            if not is_newer:
+                return None
+
+            min_version = manifest.get("min_version")
+            if min_version and self._version_tuple < parse_version(str(min_version)):
+                manifest["mandatory"] = True  # 当前版本太旧，必须更新
+            manifest["source"] = _redact(source)
+            self._manifest = manifest
+            self._manifest_base = source  # 相对 url 按提供该 manifest 的源解析
+            return manifest
 
     # ------------------------------------------------------------------ 下载
-    def download(self, progress: Optional[Callable[[int, int], Optional[bool]]] = None) -> Path:
-        """下载更新 zip 并校验 SHA256。
-
-        progress(已下载字节, 总字节)：总字节未知时为 0；回调返回 False 表示取消下载。
-        """
+    def _download(self, progress: Optional[Callable[[int, int], Optional[bool]]] = None) -> Path:
         m = self._manifest
         if not m:
             raise UpdateError("请先调用 check() 并确认有新版本")
+        version = str(m.get("version") or "")
+        if not VERSION_RE.match(version):
+            raise UpdateError(f"版本号不合法: {version!r}")
+        sha = m.get("sha256")
+        if not isinstance(sha, str) or not _SHA256_RE.match(sha.strip().lower()):
+            raise UpdateError("manifest 缺少合法的 sha256，拒绝下载")
+        expected = sha.strip().lower()
+        expected_size = m.get("size") if isinstance(m.get("size"), int) else None
+
         url = self._resolve(m["url"])
-        version = str(m["version"])
         dl_dir = self.work_dir / "download"
         dl_dir.mkdir(parents=True, exist_ok=True)
-        dest = dl_dir / f"{self.app_name}-{version}.zip"
-        part = dest.with_suffix(".zip.part")
-        expected = str(m.get("sha256") or "").strip().lower()
+        dl_root = dl_dir.resolve()
+        dest = (dl_dir / f"{self._safe_name}-{version}.zip").resolve()
+        if dest.parent != dl_root:
+            raise UpdateError("下载目标路径越出了下载目录")
+        part = (dl_dir / f"{self._safe_name}-{version}-{os.getpid()}-{uuid.uuid4().hex[:8]}.zip.part")
 
-        stream, total = self._open_url(url, timeout=60)
+        if expected_size:
+            try:
+                free = shutil.disk_usage(dl_dir).free
+            except OSError:
+                free = 0
+            if free and free < expected_size * 3 + 100 * 1024 * 1024:
+                raise UpdateError("磁盘空间不足，无法下载更新包")
+
+        try:
+            stream, total = self._open_url(url, timeout=max(self.timeout, 60))
+        except Exception as exc:
+            raise _normalize_error(exc, "打开更新包下载地址失败") from exc
+
         h = hashlib.sha256()
         done = 0
         try:
+            if expected_size and total and total != expected_size:
+                raise UpdateError("更新包大小与 manifest.size 不一致")
             with open(part, "wb") as f:
                 while True:
-                    chunk = stream.read(256 * 1024)
+                    try:
+                        chunk = stream.read(256 * 1024)
+                    except Exception as exc:
+                        raise _normalize_error(exc, "下载更新包失败") from exc
                     if not chunk:
                         break
                     f.write(chunk)
                     h.update(chunk)
                     done += len(chunk)
-                    if progress is not None and progress(done, total) is False:
-                        raise UpdateCancelled("用户取消下载")
+                    if expected_size and done > expected_size:
+                        raise UpdateError("下载内容超过 manifest.size")
+                    if progress is not None:
+                        try:
+                            if progress(done, total) is False:
+                                raise UpdateCancelled("用户取消下载")
+                        except UpdateCancelled:
+                            raise
+                        except Exception:
+                            pass  # 进度回调异常不影响下载
+            if expected_size and done != expected_size:
+                raise UpdateError("更新包实际大小与 manifest.size 不一致")
+            if h.hexdigest().lower() != expected:
+                raise UpdateError("更新包 SHA256 校验失败：文件不完整或已被篡改")
+            part.replace(dest)
         except BaseException:
             try:
                 part.unlink()
@@ -368,55 +869,171 @@ class AutoUpdater:
             except Exception:
                 pass
 
-        if expected and h.hexdigest().lower() != expected:
-            try:
-                part.unlink()
-            except OSError:
-                pass
-            raise UpdateError("更新包 SHA256 校验失败：文件不完整或已被篡改")
-
-        part.replace(dest)
         self._zip_path = dest
-        self._log(f"[update] 下载完成: {dest} ({done} 字节)")
+        self._emit(f"[update] 下载完成: {dest.name} ({done} 字节)")
         return dest
 
+    def download(self, progress: Optional[Callable[[int, int], Optional[bool]]] = None) -> Path:
+        """下载更新 zip，强制校验 manifest.sha256（以及 size，若提供）。"""
+        with self._lock:
+            with _InstanceLock(self.lock_file):
+                return self._download(progress)
+
     # ------------------------------------------------------------------ 解压
-    def extract(self) -> Path:
-        """把更新 zip 解压到工作区 staging 目录，返回该目录。防 zip 路径穿越。"""
+    def _extract(self) -> Path:
         if not self._zip_path:
             raise UpdateError("请先调用 download()")
         staging = self.work_dir / "staging"
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True, exist_ok=True)
         root = staging.resolve()
+        total = 0
         try:
             with zipfile.ZipFile(self._zip_path) as zf:
-                for info in zf.infolist():
-                    target = (staging / info.filename).resolve()
+                infos = zf.infolist()
+                if len(infos) > self.max_extract_entries:
+                    raise UpdateError(f"更新包条目数超过上限（{self.max_extract_entries}）")
+                for info in infos:
+                    name = info.filename.replace("\\", "/")
+                    if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in name.split("/"):
+                        raise UpdateError(f"压缩包包含非法路径: {info.filename}")
+                    if info.flag_bits & 0x1:
+                        raise UpdateError(f"压缩包包含加密条目: {info.filename}")
+                    mode = (info.external_attr >> 16) & 0xFFFF
+                    if mode and stat.S_ISLNK(mode):
+                        raise UpdateError(f"压缩包包含符号链接: {info.filename}")
+                    ftype = stat.S_IFMT(mode)
+                    if ftype and ftype not in (stat.S_IFREG, stat.S_IFDIR):
+                        raise UpdateError(f"压缩包包含非常规文件: {info.filename}")
+                    target = (staging / name).resolve()
                     if target != root and root not in target.parents:
                         raise UpdateError(f"压缩包包含非法路径: {info.filename}")
-                zf.extractall(staging)
+                    total += max(int(info.file_size or 0), 0)
+                    if total > self.max_extract_size:
+                        raise UpdateError("更新包解压后总大小超过上限")
+                written = 0
+                for info in infos:
+                    name = info.filename.replace("\\", "/")
+                    target = (staging / name).resolve()
+                    if info.is_dir() or name.endswith("/"):
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info) as src, open(target, "wb") as dst:
+                        while True:
+                            chunk = src.read(256 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > self.max_extract_size:
+                                raise UpdateError("更新包解压后总大小超过上限")
+                            dst.write(chunk)
         except zipfile.BadZipFile as exc:
+            shutil.rmtree(staging, ignore_errors=True)
             raise UpdateError(f"更新包不是有效的 zip 文件: {exc}") from exc
+        except UpdateError:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except Exception as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise _normalize_error(exc, "解压更新包失败") from exc
 
-        if not (staging / self.exe_name).is_file():
+        exe = staging / self.exe_name
+        if not exe.is_file():
+            shutil.rmtree(staging, ignore_errors=True)
             raise UpdateError(f"更新包中缺少 {self.exe_name}，已中止更新")
+        if self.exe_verifier is not None:
+            try:
+                self.exe_verifier(exe)
+            except Exception as exc:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise _normalize_error(exc, "更新包 exe 校验失败") from exc
         return staging
 
-    # ------------------------------------------------------------------ 安装
-    def install(self, staging: Path, *, restart: bool = True) -> Path:
-        """生成并启动替换脚本。
+    def extract(self) -> Path:
+        """把更新 zip 解压到 staging 并做安全校验。"""
+        with self._lock:
+            with _InstanceLock(self.lock_file):
+                return self._extract()
 
-        调用后主程序必须立刻退出（sys.exit(0) / os._exit(0)）：
-        脚本会等本进程结束，把 staging 覆盖到安装目录（含删除旧版多余文件），
-        然后重新启动 exe。restart=False 时只替换、不自动拉起。
-        """
+    # ------------------------------------------------------------------ 安装
+    def _check_install_preconditions(self, staging: Path) -> None:
+        if not staging.is_dir():
+            raise UpdateError(f"staging 目录不存在: {staging}")
+        if not (staging / self.exe_name).is_file():
+            raise UpdateError(f"staging 中缺少 {self.exe_name}")
+        app_dir = self.app_dir
+        app_norm = os.path.normcase(str(app_dir.resolve()))
+        for env_name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot"):
+            base = os.environ.get(env_name)
+            if not base:
+                continue
+            base_norm = os.path.normcase(str(Path(base).resolve()))
+            if app_norm == base_norm or app_norm.startswith(base_norm + os.sep):
+                raise UpdateError(
+                    f"安装目录 {app_dir} 位于受保护目录 {base}，无法自更新；请安装到 %LOCALAPPDATA%\\Programs\\<App>"
+                )
+        # 可写性实测：提前失败，避免退出主程序后才发现
+        try:
+            fd, probe = tempfile.mkstemp(prefix=".update_write_test_", dir=str(app_dir))
+            os.close(fd)
+            os.unlink(probe)
+        except OSError as exc:
+            raise UpdateError(f"安装目录不可写: {app_dir}（{exc}）") from exc
+        # 备份 + 覆盖需要约 2 倍 staging 空间
+        need = 0
+        try:
+            for p in staging.rglob("*"):
+                if p.is_file():
+                    need += p.stat().st_size
+        except OSError:
+            need = 0
+        try:
+            free = shutil.disk_usage(app_dir).free
+        except OSError:
+            free = 0
+        if free and need and free < need * 2 + 100 * 1024 * 1024:
+            raise UpdateError("安装目录所在磁盘空间不足，无法备份并替换")
+
+    def _install(self, staging: Path, *, restart: bool = True) -> Path:
         if os.name != "nt":
             raise UpdateError("install() 仅支持 Windows")
-        bat = self.work_dir / f"apply_update_{int(time.time())}.bat"
-        _write_bat(bat, render_apply_bat(str(self.app_dir), str(staging), os.getpid(), self.exe_name, restart))
+        self._check_install_preconditions(staging)
+        # 持有实例锁直到本进程退出（替换脚本等待 PID 消失后才开始工作）
+        if self._instance_lock is None:
+            self._instance_lock = _InstanceLock(self.lock_file).acquire()
+
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        old_version = ""
+        try:
+            result = self.consume_update_result()
+            if result:
+                old_version = result.get("to", "")
+        except Exception:
+            pass
+        version = str((self._manifest or {}).get("version") or "")
+        bat = self.work_dir / f"apply_update_{int(time.time())}_{os.getpid()}_{uuid.uuid4().hex[:8]}.bat"
+        _write_bat(
+            bat,
+            render_apply_bat(
+                str(self.app_dir),
+                str(staging),
+                os.getpid(),
+                self.exe_name,
+                restart,
+                backup=str(self.backup_dir),
+                work_dir=str(self.work_dir),
+                from_version=old_version or self.current_version,
+                to_version=version,
+            ),
+        )
 
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        # 把旧结果文件清掉，避免启动后读到上一轮记录
+        try:
+            self.result_file.unlink()
+        except OSError:
+            pass
         # 用 bat.name + cwd 启动，避开 cmd /c 对带空格路径的引号解析问题
         subprocess.Popen(
             ["cmd.exe", "/c", bat.name],
@@ -427,24 +1044,84 @@ class AutoUpdater:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self._log(f"[update] 已启动替换脚本: {bat}")
+        self._emit(f"[update] 已启动替换脚本: {bat.name}")
         return bat
+
+    def install(self, staging: Optional[Path] = None, *, restart: bool = True) -> Path:
+        """生成并启动事务式替换脚本（备份 -> 覆盖 -> 失败回滚 -> 写结果）。
+
+        staging 可用参数传入（例如分开调用 download / extract 的返回值）；
+        调用后主程序必须立刻退出（sys.exit(0) / os._exit(0)），脚本才会开始替换。
+        """
+        with self._lock:
+            target = Path(staging) if staging is not None else (self.work_dir / "staging")
+            return self._install(target, restart=restart)
 
     def download_and_install(self, progress=None, *, restart: bool = True) -> Path:
         """下载 -> 校验 -> 解压 -> 启动替换脚本。返回后主程序必须立刻退出。"""
-        self.download(progress)
-        staging = self.extract()
-        return self.install(staging, restart=restart)
+        with self._lock:
+            with _InstanceLock(self.lock_file):
+                self._download(progress)
+                staging = self._extract()
+                # 释放临时锁后再由 _install 重新持有（保持到进程退出）
+            self._instance_lock = _InstanceLock(self.lock_file).acquire()
+            return self._install(staging, restart=restart)
 
-    # ------------------------------------------------------------------ 清理
+    # ------------------------------------------------------------------ 结果 / 清理
+    def consume_update_result(self) -> Optional[dict]:
+        """读取并消费上一轮替换结果（status=ok / backup_failed / rolled_back / rollback_failed）。
+
+        - 成功：清理 backup 目录与结果文件，返回 dict；
+        - 失败：保留 backup 供人工恢复，返回 dict（含 status/rc/rollback_rc）供 UI 提示。
+        """
+        try:
+            raw = self.result_file.read_text("utf-8", errors="replace")
+        except OSError:
+            return None
+        result = {}
+        for line in raw.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                result[k.strip()] = v.strip()
+        if not result:
+            return None
+        status = result.get("status", "")
+        if status == "ok":
+            shutil.rmtree(self.backup_dir, ignore_errors=True)
+        try:
+            self.result_file.unlink()
+        except OSError:
+            pass
+        result["ok"] = status == "ok"
+        return result
+
     def cleanup(self) -> None:
-        """清理上一轮更新残留（建议每次启动时调用一次，开销很小）。"""
-        shutil.rmtree(self.work_dir / "staging", ignore_errors=True)
+        """清理上一轮更新残留（建议每次启动时调用一次，整体容错不抛异常）。"""
+        try:
+            shutil.rmtree(self.work_dir / "staging", ignore_errors=True)
+        except Exception:
+            pass
         dl = self.work_dir / "download"
-        if dl.is_dir():
-            for p in dl.iterdir():
-                try:
-                    if p.is_file():
-                        p.unlink()
-                except OSError:
-                    pass
+        try:
+            if dl.is_dir():
+                for p in dl.iterdir():
+                    try:
+                        if p.is_file():
+                            p.unlink()
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+        # 清理超过 24h 的遗留替换脚本 / 日志
+        try:
+            cutoff = time.time() - 24 * 3600
+            if self.work_dir.is_dir():
+                for p in self.work_dir.glob("apply_update_*.bat"):
+                    try:
+                        if p.is_file() and p.stat().st_mtime < cutoff:
+                            p.unlink()
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+        # 单个实例锁文件保留在 work_dir（运行时锁由操作系统维护）
