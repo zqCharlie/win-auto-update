@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.3.0。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.0。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -40,6 +40,7 @@ import hashlib
 import json
 import locale
 import os
+import queue
 import re
 import shutil
 import stat
@@ -54,10 +55,9 @@ import urllib.request
 import uuid
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "VERSION_RE",
@@ -497,6 +497,10 @@ class _InstanceLock:
                 fh.close()
             except OSError:
                 pass
+        try:
+            _held_locks.remove(self)
+        except ValueError:
+            pass
 
     def __enter__(self) -> _InstanceLock:
         return self.acquire()
@@ -507,7 +511,7 @@ class _InstanceLock:
 
 @atexit.register
 def _release_all_locks() -> None:
-    for lock in _held_locks:
+    for lock in list(_held_locks):
         lock.release()
 
 
@@ -529,6 +533,7 @@ class AutoUpdater:
         allow_local_sources: bool = False,
         source_timeout: float = 5.0,
         check_budget: float = 8.0,
+        failure_backoff: int = 600,
         max_manifest_size: int = _MAX_MANIFEST_BYTES,
         max_extract_size: int = _DEFAULT_MAX_EXTRACT_BYTES,
         max_extract_entries: int = _DEFAULT_MAX_EXTRACT_ENTRIES,
@@ -557,13 +562,25 @@ class AutoUpdater:
         self.timeout = timeout
         self.source_timeout = source_timeout
         self.check_budget = check_budget
+        self.failure_backoff = max(0, int(failure_backoff))
         self.max_manifest_size = max_manifest_size
         self.max_extract_size = max_extract_size
         self.max_extract_entries = max_extract_entries
         self._log = log or (lambda _msg: None)
 
         # 信任链配置：默认必须提供公钥；未签名仅允许显式 allow_unsigned=True（本地测试）
-        self.trusted_keys = {str(k): str(v).strip().lower() for k, v in (trusted_keys or {}).items()}
+        self.trusted_keys = {}
+        for raw_k, raw_v in (trusted_keys or {}).items():
+            k = str(raw_k).strip()
+            v = str(raw_v).strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{16}", k):
+                raise ValueError(f"非法的 trusted_keys key_id: {raw_k!r}（需要 16 位小写十六进制）")
+            if not re.fullmatch(r"[0-9a-f]{64}", v):
+                raise ValueError(f"非法的 trusted_keys 公钥: {k}（需要 64 位十六进制 Ed25519 公钥）")
+            pub = bytes.fromhex(v)
+            if public_key_id(pub) != k:
+                raise ValueError(f"trusted_keys key_id 与公钥不匹配: key_id={k}, 实际={public_key_id(pub)}")
+            self.trusted_keys[k] = v
         self.allow_unsigned = bool(allow_unsigned)
         if not self.trusted_keys and not self.allow_unsigned:
             raise ValueError(
@@ -571,6 +588,11 @@ class AutoUpdater:
             )
         self.allow_insecure_http = bool(allow_insecure_http)
         self.allow_local_sources = bool(allow_local_sources)
+        for item in self.manifest_urls:
+            try:
+                self._validate_url_policy(item)
+            except UpdateError as exc:
+                raise ValueError(f"非法的 manifest_url {item!r}: {exc}") from exc
         self.exe_verifier = exe_verifier
 
         # 打包后 sys.executable 就是 exe 自身的绝对路径（onefile / onedir 都一样）
@@ -611,6 +633,8 @@ class AutoUpdater:
             if base_url and urllib.parse.urlsplit(base_url).scheme.lower() == "https":
                 raise UpdateError("拒绝从 https manifest 降级到 http 地址")
             return
+        if scheme and scheme != "file":
+            raise UpdateError(f"不支持的更新源协议: {scheme}（只允许 https）")
         # 本地路径 / file:// / UNC / 盘符
         if not self.allow_local_sources:
             raise UpdateError("不允许本地/文件更新源（内网或自测请显式 allow_local_sources=True）")
@@ -775,8 +799,16 @@ class AutoUpdater:
             manifest = json.loads(raw.decode("utf-8-sig"))
         except Exception as exc:
             raise UpdateError(f"manifest 不是合法 JSON: {exc}") from exc
-        self._validate_manifest(manifest or {})
+        if not isinstance(manifest, dict):
+            raise UpdateError("latest.json 格式不正确")
+        # 先对原始字段验签，再做归一化/校验；避免大写 sha256 或带空白的 version 破坏签名
         self._verify_signature(manifest)
+        self._validate_manifest(manifest)
+        m_exe = manifest.get("exe")
+        if isinstance(m_exe, str) and m_exe and m_exe.lower() != self.exe_name.lower():
+            raise UpdateError(
+                f"发布包 exe 名已变更（manifest.exe={m_exe!r}，当前={self.exe_name!r}），无法自更新，请重新安装"
+            )
         return manifest
 
     def _probe_source(self, source: str):
@@ -806,6 +838,13 @@ class AutoUpdater:
                 # 只有 0 <= delta < interval 才节流；时间回拨（delta < 0）时重新检查而不是长期跳过
                 if 0 <= delta < self.check_interval:
                     return None
+                try:
+                    failed_at = float(state.get("last_failure", 0) or 0)
+                except (TypeError, ValueError):
+                    failed_at = 0.0
+                fail_delta = now - failed_at
+                if self.failure_backoff and 0 <= fail_delta < self.failure_backoff:
+                    return None
 
             pref = state.get("preferred_index")
             order = list(range(len(self.manifest_urls)))
@@ -813,29 +852,39 @@ class AutoUpdater:
                 order.remove(pref)
                 order.insert(0, pref)
 
-            results: dict = {}
-            executor = ThreadPoolExecutor(max_workers=min(4, len(order)), thread_name_prefix="update-probe")
-            futures = {
-                executor.submit(self._probe_source, self.manifest_urls[idx]): idx for idx in order
-            }
-            try:
-                done, _not_done = wait(list(futures.keys()), timeout=self.check_budget)
-            finally:
-                for fut in futures:
-                    fut.cancel()
-                executor.shutdown(wait=False, cancel_futures=True)
+            # 用守护线程探测，避免 DNS 阻塞时解释器退出被 concurrent.futures 的 atexit join 卡住
+            results_q: queue.Queue = queue.Queue()
+            workers = []
+
+            def _worker(i: int, src: str) -> None:
+                results_q.put(self._probe_source(src) + (i,))
+
+            for idx in order:
+                t = threading.Thread(target=_worker, args=(idx, self.manifest_urls[idx]), daemon=True,
+                                     name=f"update-probe-{idx}")
+                t.start()
+                workers.append(t)
+            deadline = time.monotonic() + max(0.0, float(self.check_budget))
+            probed: dict[int, tuple] = {}
+            while len(probed) < len(order):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    manifest, err, idx = results_q.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                probed[idx] = (manifest, err)
 
             best_idx = None
             best = None          # (version_tuple, manifest)
             first_ok_idx = None
-            for fut in futures:  # 按探测顺序（而非完成顺序）处理，结果确定
-                idx = futures[fut]
+            for idx in order:  # 按探测顺序（而非完成顺序）处理，结果确定
                 source = self.manifest_urls[idx]
-                if fut in done:
-                    manifest, err = fut.result()
+                if idx in probed:
+                    manifest, err = probed[idx]
                 else:
                     manifest, err = None, "探测超时"
-                results[idx] = manifest
                 if err is not None:
                     self._emit(f"[update] 更新源不可用: {_redact(source)} ({err})")
                     continue
@@ -848,6 +897,8 @@ class AutoUpdater:
 
             if best is None or best_idx is None:
                 self._emit("[update] 所有更新源都不可用")
+                state["last_failure"] = now
+                self._save_state(state)
                 return None
 
             ver, manifest = best
@@ -856,11 +907,22 @@ class AutoUpdater:
 
             state["last_check"] = now
             state["preferred_index"] = best_idx if is_newer else first_ok_idx
+            state.pop("last_failure", None)
             # 清理旧版遗留的完整 URL 状态字段，避免泄露签名 query
             state.pop("preferred_source", None)
             self._save_state(state)
 
             if not is_newer:
+                return None
+
+            # 防循环兜底：上次已成功替换到目标版本，但当前进程仍自报旧版本 -> 拒绝再次安装
+            last_install = state.get("last_install")
+            last_to = last_install.get("to") if isinstance(last_install, dict) else None
+            if isinstance(last_to, str) and last_to == manifest["version"] and self.current_version != last_to:
+                self._emit(
+                    f"[update] 版本 {last_to} 上次安装成功但未生效（当前仍为 {self.current_version}），"
+                    "已停止自动更新，请重新安装应用"
+                )
                 return None
 
             min_version = manifest.get("min_version")
@@ -1050,6 +1112,12 @@ class AutoUpdater:
 
     # ------------------------------------------------------------------ 安装
     def _check_install_preconditions(self, staging: Path) -> None:
+        if not getattr(sys, "frozen", False):
+            raise UpdateError("install() 仅支持 PyInstaller 打包后的 frozen exe；开发态 python 运行禁止覆盖环境")
+        staging_resolved = staging.resolve()
+        work_resolved = self.work_dir.resolve()
+        if staging_resolved != work_resolved and work_resolved not in staging_resolved.parents:
+            raise UpdateError(f"staging 目录必须位于更新器工作目录内: {work_resolved}")
         if not staging.is_dir():
             raise UpdateError(f"staging 目录不存在: {staging}")
         if not (staging / self.exe_name).is_file():
@@ -1174,10 +1242,21 @@ class AutoUpdater:
         - 成功：清理 backup 目录与结果文件，返回 dict；
         - 失败：保留 backup 供人工恢复，返回 dict（含 status/rc/rollback_rc）供 UI 提示。
         """
+        tmp = self.result_file.with_name(f".result.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            raw = self.result_file.read_text("utf-8", errors="replace")
+            os.replace(self.result_file, tmp)
         except OSError:
             return None
+        try:
+            try:
+                raw = tmp.read_text("utf-8", errors="replace")
+            except OSError:
+                return None
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
         result = {}
         for line in raw.splitlines():
             if "=" in line:
@@ -1191,10 +1270,11 @@ class AutoUpdater:
         status = result.get("status", "")
         if status == "ok":
             shutil.rmtree(self.backup_dir, ignore_errors=True)
-        try:
-            self.result_file.unlink()
-        except OSError:
-            pass
+            if "to" in result:
+                with self._lock:
+                    state = self._load_state()
+                    state["last_install"] = {"from": result.get("from", ""), "to": result["to"], "at": time.time()}
+                    self._save_state(state)
         result["ok"] = status == "ok"
         return result
 
