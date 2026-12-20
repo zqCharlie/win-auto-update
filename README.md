@@ -2,9 +2,9 @@
 
 Windows exe 自动在线更新（无服务器 · Python 3.10+ / PyInstaller）。更新包与 `latest.json` 放在任意静态可读位置（GitHub / Gitee Releases、OSS/COS、共享盘、本地目录），exe 自己完成 **检查 → 验签 → 下载 → SHA256 校验 → 解压 → 退出 → 事务式替换（备份/失败回滚） → 重启**。
 
-> **定位说明（v1.3.0 起）**：本仓库是可复用的自动更新模板/项目技能，不是业务 App，也不把任何具体项目的应用名、路径或仓库写死在更新器里。新项目克隆模板或对已有工程运行 `tools/init_project.py`，生成项目专属的 `autoupdate.json` 与 `autoupdate_config.py`；再用 `tools/publish_release.py` 发布到自己的 GitHub/Gitee 更新源。README 中的 `MyApp`、`<owner>/<repo>` 仅用于演示；仓库 Release 是源码版本，不包含业务更新包。
+> **定位说明（v1.4.0 起）**：本仓库是可复用的自动更新模板/项目技能，不是业务 App，也不把任何具体项目的应用名、路径或仓库写死在更新器里。新项目克隆模板或对已有工程运行 `tools/init_project.py`，生成项目专属的 `autoupdate.json` 与 `autoupdate_config.py`；再用 `tools/publish_release.py` 发布到自己的 GitHub/Gitee 更新源。README 中的 `YourApp`、`<owner>/<repo>` 仅用于演示；仓库 Release 是源码版本，不包含业务更新包。
 
-> GitHub 为唯一事实源：<https://github.com/zqCharlie/win-auto-update>（`main`）；Gitee 同步镜像：<https://gitee.com/zqcharlie9/win-auto-update>（配置 `GITEE_SSH_KEY` / `GITEE_REPO` 后由 mirror workflow 单向自动同步）。请到 GitHub 提 Issue / PR。
+> GitHub 为唯一事实源：<https://github.com/zqCharlie/win-auto-update>（`main`）；Gitee 镜像：<https://gitee.com/zqcharlie9/win-auto-update>。当前 Gitee 为人工同步（未配置 mirror Secrets 时两仓 git 历史不保证一致，文件树保持一致）；配置 `GITEE_SSH_KEY` / `GITEE_REPO` 后由 mirror workflow 单向自动同步，首次启用会重写 Gitee `main` 历史（树一致，无内容损失）。请到 GitHub 提 Issue / PR。
 
 ## 安全提示（务必先读）
 
@@ -28,6 +28,8 @@ APP_NAME="YourApp"
 REPO="yourname/$APP_NAME"
 git clone https://github.com/zqCharlie/win-auto-update.git "$APP_NAME"
 cd "$APP_NAME"
+# 新项目：切断模板历史与继承的 tag，换成自己的远端（保留模板仓库本身时改用方式 B）
+rm -rf .git && git init -b main
 python tools/keygen.py --out keys/update_private.key
 # 终端会打印 key_id、公钥以及客户端 trusted_keys 配置
 ```
@@ -40,7 +42,7 @@ python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1
     --sign-key keys/update_private.key
 ```
 
-生成：`autoupdate.json`（发布配置：应用名/exe/路径/更新源）、`autoupdate_config.py`（客户端常量，已含 `MANIFEST_URLS` 与自动推导的 `TRUSTED_KEYS`）、`AUTOUPDATE.md`（本项目接入说明）。`updater/app_updater.py`、`tools/*` 已就位。
+生成：`autoupdate.json`（发布配置：应用名/exe/路径/更新源，含 `template_version`）、`autoupdate_config.py`（客户端常量，已含 `MANIFEST_URLS` 与自动推导的 `TRUSTED_KEYS`）、`AUTOUPDATE.md`（本项目接入说明）、`.autoupdate-template.json`（模板版本与文件哈希，用于后续升级）；同时复制 `updater/app_updater.py`、`tools/*`、`examples/` 与回归测试到目标工程，并在 `.gitignore` 追加 `keys/`、`*.key`、`release/`、`__pycache__/`。若 `--sign-key` 在目标目录外，配置只写约定相对路径 `keys/update_private.key`，发布时用 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。
 
 3. 客户端接入（完整线程安全 Tkinter 示例见 `examples/main_with_autoupdate.py`）：
 
@@ -70,7 +72,10 @@ if manifest:
 ```bash
 pyinstaller --noconfirm --onedir --name "$APP_NAME" main.py
 
-# 先构建各源产物并校验，不联网
+# 版本单一来源：一次同步 autoupdate.json 与 autoupdate_config.py 的 APP_VERSION
+python tools/bump_version.py 1.0.0
+
+# 先构建各源产物并校验，不联网（会校验配置/客户端版本与 --version 一致）
 python tools/publish_release.py --version 1.0.0 --dry-run
 
 # 正式上传：Windows PowerShell 用 $env:GITHUB_TOKEN / $env:GITEE_TOKEN；Linux/macOS 用 export
@@ -82,7 +87,13 @@ python tools/publish_release.py --version 1.0.0 --notes "修复若干问题"
 - `gitee-release`：用 `GITEE_TOKEN` 创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；
 - `static`：只生成产物并打印手动上传提示（OSS/COS/自建静态站点）。
 
+发布前会校验版本一致性（不一致直接拒绝并提示先跑 `bump_version.py`）；正式发布完成后逐源回读 `manifest_url` 核对 `version/sha256/size`（`--no-verify` 可跳过）；多源部分失败会最后汇总，并提示 `--source <name> --force` 补发；CI 可用 `--skip-missing-tokens` 在缺少某源 token 时告警跳过。
+
 5. 本地端到端自测（无需外网 / 真实 exe）：`python tools/self_test.py`；单元测试：`python -m unittest discover -s tests -v`；静态检查：`ruff check .`。
+
+6. 升级已接入工程的模板文件（默认不覆盖本地改过的文件）：`python tools/init_project.py --target . --upgrade`；确认强制覆盖加 `--force`，只看计划加 `--print-only`。
+
+> beta 通道提示：GitHub 的 `releases/latest` 只指向非 prerelease，beta 版本请使用 Gitee/static 源或独立清单地址；可用 `init_project.py --config-prefix beta` 生成 `autoupdate-beta.json` / `autoupdate_config_beta.py`，避免覆盖稳定通道配置。
 
 > 首次发版前，如果尚未初始化，`autoupdate_config.py` 不存在时示例会回退到占位符并提示配置，不会去请求必然 404 的地址。
 
@@ -90,6 +101,7 @@ python tools/publish_release.py --version 1.0.0 --notes "修复若干问题"
 
 `manifest_urls` 中的源会被**并发探测**（上次成功的源优先调度）：单源超时 `source_timeout`（默认 5s），总预算 `check_budget`（默认 8s）；返回结果中取**版本号最高**的一个。某个源失败（断网/404/签名失败/格式错误）只记脱敏日志并跳过；全部失败返回 `None` 且不记节流时间。效果是「多源取最新、单源故障自动兜底」，而不是严格的「主源失败才用备源」。
 
+- 全部源失败时记录 `last_failure` 并做短退避（默认 600 秒，`force=True` 可绕过），不污染成功节流 `last_check`；
 - 相对 `url` 相对于「提供该 manifest 的源」解析；
 - Gitee 没有 `latest/download` 固定别名：`publish_release.py` 会把 `latest.json` 提交到配置里的 `manifest_path`（默认 `update/latest.json`），用 raw 地址 `https://gitee.com/<owner>/<repo>/raw/<branch>/update/latest.json`；zip 的绝对地址用 `zip_url_base` 展开为 `https://gitee.com/<owner>/<repo>/releases/download/<tag>`；
 - Gitee 社区版单个附件限制 100MB，超限时 `make_release.py` 会提前报错。
@@ -106,7 +118,8 @@ win-auto-update/
 ├── pyproject.toml            # requires-python >= 3.10、工具配置
 ├── autoupdate.example.json   # autoupdate.json 配置模板
 ├── updater/app_updater.py    # 客户端单文件模块（Ed25519 验签、校验、替换）
-├── tools/init_project.py     # 初始化/复制接入：生成 autoupdate.json、客户端配置与接入说明
+├── tools/init_project.py     # 初始化/复制接入：生成配置、.gitignore、模板元数据与升级入口
+├── tools/bump_version.py     # 同步 autoupdate.json 与客户端 APP_VERSION（可选本地 tag）
 ├── tools/make_release.py     # 发布端：打包 zip、回读校验、生成并签名 latest.json（支持 --config）
 ├── tools/publish_release.py  # 多源发布：GitHub Release / Gitee Release / static（--dry-run）
 ├── tools/keygen.py           # 生成 Ed25519 更新签名密钥

@@ -2,6 +2,30 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.0] - 2026-12-20
+
+按《win-auto-update 三次复查与优化建议》完成 P0/P1/P2 整改，重点解决版本漂移循环自更新、GitHub 复发布 204、开发态误覆盖与初始化卫生。
+
+### 新增
+- **`tools/bump_version.py`**：一次同步 `autoupdate.json` 的 `app.version` 与客户端配置的 `APP_VERSION`，可选 `--tag` 创建本地 `v<version>` tag；`publish_release.py` 发布前强制校验三处版本一致（`--allow-version-mismatch` 仅测试）。
+- **模板升级与通道治理**：`init_project.py` 新增 `--config-prefix`（生成 `autoupdate-beta.json` / `autoupdate_config_beta.py` / `AUTOUPDATE_BETA.md` 等独立通道文件）、`--no-tests`、`--upgrade`；初始化写 `.autoupdate-template.json`（模板版本与文件哈希），升级只覆盖哈希未变的文件；`autoupdate.json` 写入 `template_version` 与 `paths.client_config`。
+- **发布可观测性**：`publish_release.py` 发布后默认回读 `manifest_url` 校验 `version/sha256/size`（`--no-verify` 跳过）；多源结果末尾汇总并提示 `--source <name> --force` 补发；`--skip-missing-tokens` 支持 CI 可选源；校验 `tag_prefix`/`branch`/Gitee `manifest_path` 白名单。
+
+### 修复
+- **P0-1 版本一致性/循环自更新**：`publish_release.py` 拒绝配置/客户端版本与 `--version` 不一致；`consume_update_result()` 在 `state.json` 记录 `last_install`，`check()` 发现目标版本已安装成功但当前仍自报旧版本时停止自动安装并提示重新安装。
+- **P1-2 GitHub 204**：删除旧附件的 DELETE 返回 204 不再当失败；已有 Release 每次 PATCH 同步 `prerelease` 与 notes，同一 tag 可重复发布。
+- **P1-3 安装守卫**：`install()` 强制要求 `sys.frozen`，staging 必须位于更新器 `work_dir` 内；开发态或越界 staging 抛 `UpdateError`。
+- **P1-4 初始化卫生**：`init_project.py` 自动追加 `.gitignore`（`keys/`、`*.key`、`release/`、`__pycache__/`）；目标外 `--sign-key` 只写相对路径 `keys/update_private.key` 并提示；默认复制 `tests/`、`examples/`、`tools/self_test.py`；`make_release.py`/`publish_release.py` 支持 `AUTOUPDATE_SIGN_KEY` 环境变量回退；文档补充新项目切断模板 git 历史/tag。
+- **P2-6 验签顺序**：`_fetch_manifest` 先对原始字段验签再归一化，第三方 manifest 的大写 sha256/带空白 version 可正常通过。
+- **P2-7 构造期校验**：`trusted_keys` 校验 key_id/公钥格式与指纹匹配；`manifest_urls` 构造期校验协议，非法 scheme 给出明确错误；`exe` 名与客户端不一致时拒绝该源并提示重新安装。
+- **P2-8 发布健壮性**：Gitee 删除旧附件检查重试返回码（200/204/404）；多源部分失败汇总；Gitee token 走 query string 的安全提示写入文档。
+- **P2-9 workflow**：notes/version 改经环境变量传递；发布前自动 `bump_version.py` 并跑 tests/self_test；按 `paths.dist` 自动区分 onedir/onefile；缺 Gitee token 时告警跳过（`--skip-missing-tokens`）。
+- **P2-10 客户端细节**：`_InstanceLock.release()` 从 `_held_locks` 移除；全部源失败记录 `last_failure` 并短退避（`failure_backoff=600`，不污染 `last_check`）；并发探测改用守护线程 + queue；`consume_update_result()` 原子挪走结果文件避免并发重复消费。
+- **P2-11 仓库治理**：README/技术方案如实说明当前 Gitee 为人工同步、配置 Secrets 后 mirror workflow 自动同步；beta 明确不承诺 GitHub `releases/latest`（文档 + 发布告警）。
+
+### 测试
+- 新增/更新回归测试：版本不一致拒绝与 bump、外置密钥相对路径与环境变量、`.gitignore` 幂等、config-prefix、upgrade 跳过本地修改、GitHub 204、构造期校验、大写 sha256 验签、循环自更新兜底、失败退避、frozen/staging 守卫、锁列表清理、发布后回读等；共 92 项通过（2 项 Windows-only 跳过），`ruff check .` 通过。
+
 ## [1.3.0] - 2026-12-20
 
 将仓库从“带示例参数的项目”改造成**可复用模板 / 项目技能**：新软件通过初始化工具生成自己的配置与更新源，不再手改或写死当前仓库参数。

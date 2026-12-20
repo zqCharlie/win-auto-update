@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "template_version": "1.4.0",
   "app": {
     "name": "YourApp",
     "exe": "YourApp.exe",
@@ -10,7 +11,8 @@
     "dist": "dist/YourApp",
     "out": "release",
     "sign_key": "keys/update_private.key",
-    "manifest_name": "latest.json"
+    "manifest_name": "latest.json",
+    "client_config": "autoupdate_config.py"
   },
   "release": {
     "notes": ""
