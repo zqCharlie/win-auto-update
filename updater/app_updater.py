@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.0。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.1。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -57,7 +57,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 __all__ = [
     "VERSION_RE",
@@ -624,18 +624,22 @@ class AutoUpdater:
             pass
 
     def _validate_url_policy(self, url: str, base_url: str | None = None) -> None:
-        scheme = urllib.parse.urlsplit(str(url)).scheme.lower()
-        if scheme == "https":
-            return
-        if scheme == "http":
-            if not self.allow_insecure_http:
-                raise UpdateError("只允许 https 更新源（本地自测请显式 allow_insecure_http=True）")
-            if base_url and urllib.parse.urlsplit(base_url).scheme.lower() == "https":
-                raise UpdateError("拒绝从 https manifest 降级到 http 地址")
-            return
-        if scheme and scheme != "file":
-            raise UpdateError(f"不支持的更新源协议: {scheme}（只允许 https）")
-        # 本地路径 / file:// / UNC / 盘符
+        text = str(url).strip()
+        # Windows 盘符路径 C:\... / D:/...：urlsplit 会把盘符当成 scheme（c / d），必须按本地路径处理
+        is_windows_drive = len(text) > 1 and text[1] == ":" and text[0].isalpha()
+        scheme = urllib.parse.urlsplit(text).scheme.lower()
+        if not is_windows_drive:
+            if scheme == "https":
+                return
+            if scheme == "http":
+                if not self.allow_insecure_http:
+                    raise UpdateError("只允许 https 更新源（本地自测请显式 allow_insecure_http=True）")
+                if base_url and urllib.parse.urlsplit(base_url).scheme.lower() == "https":
+                    raise UpdateError("拒绝从 https manifest 降级到 http 地址")
+                return
+            if scheme and scheme != "file":
+                raise UpdateError(f"不支持的更新源协议: {scheme}（只允许 https）")
+        # 本地路径 / file:// / UNC / Windows 盘符
         if not self.allow_local_sources:
             raise UpdateError("不允许本地/文件更新源（内网或自测请显式 allow_local_sources=True）")
 
@@ -844,6 +848,11 @@ class AutoUpdater:
                     failed_at = 0.0
                 fail_delta = now - failed_at
                 if self.failure_backoff and 0 <= fail_delta < self.failure_backoff:
+                    remain = max(0, int(self.failure_backoff - fail_delta))
+                    self._emit(
+                        f"[update] 距上次检查失败不足 {max(1, (remain + 59) // 60)} 分钟，已跳过"
+                        f"（failure_backoff={self.failure_backoff}s，force=True 可立即重试）"
+                    )
                     return None
 
             pref = state.get("preferred_index")
@@ -910,18 +919,27 @@ class AutoUpdater:
             state.pop("last_failure", None)
             # 清理旧版遗留的完整 URL 状态字段，避免泄露签名 query
             state.pop("preferred_source", None)
+            # 当前版本已达到上次安装目标，清理防循环标记，避免日后手动回退被误判
+            last_install = state.get("last_install")
+            last_to = last_install.get("to") if isinstance(last_install, dict) else None
+            if isinstance(last_to, str):
+                try:
+                    if self._version_tuple >= parse_version(last_to):
+                        state.pop("last_install", None)
+                        last_to = None
+                except Exception:
+                    pass
             self._save_state(state)
 
             if not is_newer:
                 return None
 
             # 防循环兜底：上次已成功替换到目标版本，但当前进程仍自报旧版本 -> 拒绝再次安装
-            last_install = state.get("last_install")
-            last_to = last_install.get("to") if isinstance(last_install, dict) else None
             if isinstance(last_to, str) and last_to == manifest["version"] and self.current_version != last_to:
                 self._emit(
                     f"[update] 版本 {last_to} 上次安装成功但未生效（当前仍为 {self.current_version}），"
-                    "已停止自动更新，请重新安装应用"
+                    "已停止自动更新。请重新安装应用，或删除/编辑状态文件 "
+                    f"{self.state_file} 中的 last_install 字段后重试（注意确认实际安装目录与版本）"
                 )
                 return None
 
@@ -1115,9 +1133,11 @@ class AutoUpdater:
         if not getattr(sys, "frozen", False):
             raise UpdateError("install() 仅支持 PyInstaller 打包后的 frozen exe；开发态 python 运行禁止覆盖环境")
         staging_resolved = staging.resolve()
-        work_resolved = self.work_dir.resolve()
-        if staging_resolved != work_resolved and work_resolved not in staging_resolved.parents:
-            raise UpdateError(f"staging 目录必须位于更新器工作目录内: {work_resolved}")
+        staging_root = (self.work_dir / "staging").resolve()
+        if staging_resolved != staging_root and staging_root not in staging_resolved.parents:
+            raise UpdateError(
+                f"staging 目录必须是 {staging_root} 或其子目录（拒绝 work_dir/download/backup 等其他路径）"
+            )
         if not staging.is_dir():
             raise UpdateError(f"staging 目录不存在: {staging}")
         if not (staging / self.exe_name).is_file():
