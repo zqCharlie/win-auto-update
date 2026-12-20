@@ -29,9 +29,9 @@ except ModuleNotFoundError:  # 直接在仓库里运行时，从 updater/ 导入
 APP_NAME = "MyApp"
 APP_VERSION = "1.2.0"
 
-# 示例占位符：换成你自己的仓库地址（Gitee 默认分支 master，GitHub 默认分支 main，按实际填写）
+# 示例占位符：换成你自己的仓库地址（GitHub 与 Gitee 默认分支均为 main，按实际填写）
 MANIFEST_URLS = [
-    "https://gitee.com/<owner>/<repo>/raw/master/update/latest.json",
+    "https://gitee.com/<owner>/<repo>/raw/main/update/latest.json",
     "https://github.com/<owner>/<repo>/releases/latest/download/latest.json",
 ]
 
