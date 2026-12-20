@@ -1,6 +1,6 @@
 name: Mirror to Gitee
 
-# GitHub 是唯一事实源；push 到 main / tag 或手动触发时，把提交与 tag 镜像到 Gitee。
+# GitHub 是唯一事实源；push 到 main / tag 或手动触发时，把分支或标签单向镜像到 Gitee。
 # 需要在仓库 Settings → Secrets and variables → Actions 配置：
 #   - Secret  GITEE_SSH_KEY : Gitee 仓库的 SSH deploy key（只给该仓库写权限）
 #   - Secret  GITEE_REPO    : 例如 git@gitee.com:zqcharlie9/win-auto-update.git
@@ -33,13 +33,23 @@ jobs:
             exit 0
           fi
           mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
           printf '%s\n' "${GITEE_SSH_KEY}" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -H gitee.com >> ~/.ssh/known_hosts
+          # 固定 Gitee 官方 ED25519 主机公钥并校指纹，避免信任 ssh-keyscan 的首次结果
+          GITEE_HOSTKEY='gitee.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEKxHSJ7084RmkJ4YdEi5tngynE8aZe2uEoVVsB/OvYN'
+          GITEE_FPR='SHA256:+ULzij2u99B9eWYFTw1Q4ErYG/aepHLbu96PAUCoV88'
+          printf '%s\n' "${GITEE_HOSTKEY}" > ~/.ssh/known_hosts
+          printf '%s\n' "${GITEE_HOSTKEY}" | ssh-keygen -lf - | grep -Fq "${GITEE_FPR}" || {
+            echo "::error::Gitee SSH 主机指纹不匹配，拒绝连接"
+            exit 1
+          }
           git config --global user.email "actions@github.com"
           git config --global user.name "github-actions[bot]"
           git remote add gitee "${GITEE_REPO}"
-          git push gitee "HEAD:refs/heads/${GITEE_BRANCH}" --force
-          if [ "$(git describe --tags --exact-match 2>/dev/null || true)" != "" ]; then
-            git push gitee "refs/tags/$(git describe --tags --exact-match)" --force
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            # tag 触发只推送该 tag，绝不把 Gitee main 指到旧 tag 提交
+            git push gitee "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" --force
+          else
+            git push gitee "HEAD:refs/heads/${GITEE_BRANCH}" --force
           fi
