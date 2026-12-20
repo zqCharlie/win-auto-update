@@ -12,9 +12,18 @@
   # 强制更新：低于 min_version 的旧客户端会被标记为 mandatory
   python make_release.py --app MyApp --version 2.0.0 --src dist/MyApp --min-version 1.5.0
 
+  # 多数据源（Gitee 主源 + GitHub 备源）：
+  #   GitHub 版 manifest 用相对 url（zip 和 latest.json 放同一个 Release）
+  python make_release.py --app MyApp --version 1.2.0 --src dist/MyApp --out release
+  #   Gitee 版 manifest 用绝对 url（指向 Gitee 发行版附件），提交到 Gitee 仓库的 update/latest.json
+  python make_release.py --app MyApp --version 1.2.0 --src dist/MyApp --out release_gitee ^
+      --url-base https://gitee.com/<gitee-user>/<repo>/releases/download/v1.2.0
+
 产物：
   release/MyApp-1.2.0-win64.zip   上传到托管平台（GitHub/Gitee Release、OSS、共享盘……）
-  release/latest.json             同目录上传（url 是相对地址，zip 和 json 放一起即可）
+  release/latest.json             manifest（默认名 latest.json，可用 --manifest-name 改）；
+                                  url 默认是相对地址（zip 和 json 放一起即可），
+                                  指定 --url-base 后变成 <url-base>/<zip 文件名> 的绝对地址
 """
 import argparse
 import hashlib
@@ -65,6 +74,10 @@ def main() -> int:
     ap.add_argument("--notes", default="", help="更新说明（展示给用户，可含换行）")
     ap.add_argument("--mandatory", action="store_true", help="标记为强制更新")
     ap.add_argument("--min-version", default=None, help="低于该版本的客户端一律强制更新，如 1.5.0")
+    ap.add_argument("--url-base", default=None,
+                    help="zip 的下载目录前缀；给出后 manifest 的 url 写成绝对地址 前缀/zip文件名。"
+                         "Gitee 用 https://gitee.com/<owner>/<repo>/releases/download/<tag>；不给出则用相对地址")
+    ap.add_argument("--manifest-name", default="latest.json", help="manifest 文件名（默认 latest.json）")
     args = ap.parse_args()
 
     src: Path = args.src
@@ -83,9 +96,11 @@ def main() -> int:
     zip_path = out / zip_name
     make_zip(src, zip_path)
 
+    zip_url = f"{args.url_base.rstrip('/')}/{zip_name}" if args.url_base else zip_name
+
     manifest = {
         "version": version,
-        "url": zip_name,  # 相对地址：客户端相对 latest.json 所在地址解析
+        "url": zip_url,  # 默认相对地址：客户端相对「提供该 manifest 的源」解析；--url-base 时为绝对地址
         "sha256": sha256_of(zip_path),
         "size": zip_path.stat().st_size,
         "exe": exe_name,
@@ -96,13 +111,14 @@ def main() -> int:
     if args.min_version:
         manifest["min_version"] = args.min_version.strip().lstrip("vV")
 
-    manifest_path = out / "latest.json"
+    manifest_path = out / args.manifest_name
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(f"[ok] {zip_path}  ({manifest['size'] / 1024 / 1024:.2f} MB)")
     print(f"[ok] {manifest_path}")
     print("sha256:", manifest["sha256"])
-    print("下一步：把这两个文件上传到同一位置（Release 附件 / OSS 目录 / 共享盘），保持相对位置不变。")
+    print("manifest url:", manifest["url"])
+    print("下一步：把 zip 和 manifest 上传（GitHub/Gitee Release 附件放一起；Gitee 也可把 manifest 提交进仓库，用 raw 地址）。")
     return 0
 
 
