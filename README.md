@@ -2,20 +2,37 @@
 
 不需要后端服务器：更新包和一份 `latest.json` 放在任意「静态可读」的位置，exe 自己完成 **检查 → 下载 → SHA256 校验 → 解压 → 退出 → 脚本替换 → 重启**。支持配置**多个数据源**（例如 Gitee 主源 + GitHub 备源），一个源不可用自动用另一个。
 
-## 文件
+## 目录结构
 
-| 文件 | 作用 |
+```
+win-auto-update/
+├── README.md                        # 本说明：托管选择、接入、发布步骤
+├── updater/
+│   └── app_updater.py               # 客户端更新模块（单文件，拷进你的工程即可）
+├── tools/
+│   └── make_release.py              # 发布端脚本：产物打更新 zip + 生成 latest.json
+├── examples/
+│   └── main_with_autoupdate.py      # Tkinter 主程序接入示例
+├── docs/
+│   └── 技术方案.md                  # 架构、复用、调整、风险与验收清单
+└── .gitignore
+```
+
+| 路径 | 作用 |
 |---|---|
-| `app_updater.py` | 客户端模块，拷进你的工程即可用。纯标准库（Python 3.8+），支持 PyInstaller onefile / onedir |
-| `make_release.py` | 发布端脚本：把 PyInstaller 产物打成更新 zip，并生成 `latest.json` |
-| `README.md` | 本说明 |
+| `updater/app_updater.py` | 客户端模块，拷进你的工程即可用。纯标准库（Python 3.8+），支持 PyInstaller onefile / onedir |
+| `tools/make_release.py` | 发布端脚本：把 PyInstaller 产物打成更新 zip，并生成 `latest.json` |
+| `examples/main_with_autoupdate.py` | 主程序接入示例（把 `updater/app_updater.py` 拷到你工程后可直接改 APP_VERSION / MANIFEST_URLS 使用） |
+| `docs/技术方案.md` | 技术方案：架构设计、复用方式、调整点与验收清单 |
+
+> 接入时把 `updater/app_updater.py` 拷贝到你自己的工程里，代码里的 `from app_updater import AutoUpdater` 保持不变；下文命令里的 `tools/make_release.py` 也按仓库内相对路径书写。
 
 ## 一、更新源放哪（任选其一或多个，都不需要服务器）
 
 | 方案 | 成本 | 说明 |
 |---|---|---|
 | GitHub Releases | 免费 | 把 `latest.json` 和 zip 作为**同一个 Release 的两个附件**。`manifest_url` 固定写 `https://github.com/<user>/<repo>/releases/latest/download/latest.json`；manifest 里的 `url` 是相对地址，会自动解析成同一 Release 的 zip（GitHub 的 `releases/latest/download/<附件名>` 对任意附件都有效）。国内下载可能较慢 |
-| Gitee 发行版 | 免费 | 国内快。社区版附件单文件 ≤ 100MB、单仓库附件总量 ≤ 1GB（见 Gitee 帮助中心《使用配额说明》）。附件下载地址格式为 `https://gitee.com/<owner>/<repo>/releases/download/<tag>/<文件名>`（`<tag>` 是创建发行版时的标签，如 `v1.2.0`）；Gitee 没有 GitHub 那种 `latest/download/<附件>` 固定别名，所以把 `latest.json` 提交进仓库（如 `update/latest.json`），客户端用 raw 地址 `https://gitee.com/<owner>/<repo>/raw/<分支>/update/latest.json`，manifest 里 zip 的 `url` 写成 Gitee 附件的**绝对地址**（用 `make_release.py --url-base` 生成） |
+| Gitee 发行版 | 免费 | 国内快。社区版附件单文件 ≤ 100MB、单仓库附件总量 ≤ 1GB（见 Gitee 帮助中心《使用配额说明》）。附件下载地址格式为 `https://gitee.com/<owner>/<repo>/releases/download/<tag>/<文件名>`（`<tag>` 是创建发行版时的标签，如 `v1.2.0`）；Gitee 没有 GitHub 那种 `latest/download/<附件>` 固定别名，所以把 `latest.json` 提交进仓库（如 `update/latest.json`），客户端用 raw 地址 `https://gitee.com/<owner>/<repo>/raw/<分支>/update/latest.json`，manifest 里 zip 的 `url` 写成 Gitee 附件的**绝对地址**（用 `tools/make_release.py --url-base` 生成） |
 | 阿里云 OSS / 腾讯云 COS / 七牛 等 | 按量计费，小工具一般每月几块钱 | 两个文件上传到同一目录，每次发布覆盖 `latest.json`。国内速度最好、可控（可开防盗链/日志） |
 | 公司共享盘 / 内网文件服务器 | 0 | 直接把 `latest.json` 的地址写成 UNC 路径，例如 `\\server\share\MyApp\latest.json`。模块原生支持 UNC 和本地路径，适合内网工具 |
 | 本地目录 / `file://` | 0 | 用于自测 |
@@ -37,10 +54,10 @@ Gitee 侧的准备和每版发布步骤：
 
 ```bat
 :: GitHub 版 manifest：url 为相对地址，zip 和 latest.json 作为同一个 Release 的两个附件
-python make_release.py --app MyApp --version 1.2.0 --src dist\MyApp --out release
+python tools/make_release.py --app MyApp --version 1.2.0 --src dist\MyApp --out release
 
 :: Gitee 版 manifest：url 为指向 Gitee 发行版附件的绝对地址
-python make_release.py --app MyApp --version 1.2.0 --src dist\MyApp --out release_gitee --url-base https://gitee.com/<gitee-user>/win-auto-update/releases/download/v1.2.0
+python tools/make_release.py --app MyApp --version 1.2.0 --src dist\MyApp --out release_gitee --url-base https://gitee.com/<gitee-user>/win-auto-update/releases/download/v1.2.0
 ```
 
 3. Gitee 网页「创建发行版」，标签填 `v1.2.0`，上传 zip 作为附件；把 `release_gitee\latest.json` 提交到 Gitee 仓库的 `update\latest.json`。
@@ -66,13 +83,13 @@ manifest_urls = [
 
 ```bat
 :: onedir：--src 指向产物目录（目录里只有一个 exe 时可不写 --exe）
-python make_release.py --app MyApp --version 1.2.0 --src dist\MyApp --exe MyApp.exe --notes "修复若干问题"
+python tools/make_release.py --app MyApp --version 1.2.0 --src dist\MyApp --exe MyApp.exe --notes "修复若干问题"
 
 :: onefile：--src 指向单个 exe
-python make_release.py --app MyApp --version 1.2.0 --src dist\MyApp.exe --notes "修复若干问题"
+python tools/make_release.py --app MyApp --version 1.2.0 --src dist\MyApp.exe --notes "修复若干问题"
 
 :: 强制更新：低于 1.5.0 的客户端一律 mandatory
-python make_release.py --app MyApp --version 2.0.0 --src dist\MyApp --min-version 1.5.0
+python tools/make_release.py --app MyApp --version 2.0.0 --src dist\MyApp --min-version 1.5.0
 ```
 
 输出在 `release\`：`MyApp-1.2.0-win64.zip` + `latest.json`，把**两个文件上传到同一位置**：
@@ -82,6 +99,8 @@ python make_release.py --app MyApp --version 2.0.0 --src dist\MyApp --min-versio
 - OSS：`ossutil cp -r release\ oss://<bucket>/MyApp/ --update`
 
 ## 四、主程序接入
+
+完整可运行示例见 `examples/main_with_autoupdate.py`（把 `updater/app_updater.py` 拷到你工程根目录后即可直接改造使用）。下面是要点版代码：
 
 ```python
 import sys
@@ -166,7 +185,7 @@ root.mainloop()
 1. **Windows 不允许覆盖正在运行的 exe。** 模块的做法：把新版解压到 `%LOCALAPPDATA%\AppUpdater\<应用名>\staging`，再启动同目录下生成的 `apply_update_*.bat`。bat 用 `tasklist` 轮询等主进程 PID 消失（最多约 60 秒），用 `robocopy /E /PURGE` 覆盖安装目录（失败自动重试 10 轮），再 `start` 新 exe，最后自删。
 2. **安装目录要在用户可写位置**，例如 `%LOCALAPPDATA%\Programs\MyApp`，否则覆盖文件需要管理员权限。不要装进 `Program Files`。
 3. **用户数据不要放安装目录。** `/PURGE` 会删除新版 zip 里不存在的旧文件（清理废弃 DLL 需要）；配置/数据放 `%APPDATA%` 或 `%LOCALAPPDATA%` 下自己的子目录。
-4. **发布包结构**：zip 根层级必须直接包含 exe（onedir 是整个产物目录的内容打包；onefile 是单个 exe）。`make_release.py` 已按此打包。
+4. **发布包结构**：zip 根层级必须直接包含 exe（onedir 是整个产物目录的内容打包；onefile 是单个 exe）。`tools/make_release.py` 已按此打包。
 5. **杀毒软件误报**：程序自动替换自身 exe 容易被 Defender / 国产杀软拦截；面向外部用户长期分发建议做代码签名（EV 或 OV 证书）。对内小范围工具可先加信任目录。
 6. **缓存**：请求带 `Cache-Control: no-cache`；但对象存储 / CDN 若开了强缓存，需要给 `latest.json` 设短缓存或刷新 CDN。多源配置下，一个源的缓存滞后会被其他源兜底。
 7. **防篡改**：`sha256` 能防下载损坏，但 manifest 和 zip 同处一个可信托管时够用；如果更新源本身可能被改，需要给 manifest 加签名校验。现成方案是 `tufup`（基于 TUF、适配 PyInstaller、仓库可放任意静态托管）。
