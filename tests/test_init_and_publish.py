@@ -1,4 +1,5 @@
 """可复用模板链路测试：init_project -> make_release 配置默认值 -> publish_release dry-run。"""
+import hashlib
 import importlib.util
 import json
 import os
@@ -14,6 +15,7 @@ for _p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
         sys.path.insert(0, _p)
 
 import app_updater as au
+import bump_version
 import init_project
 import make_release
 import publish_release
@@ -54,12 +56,24 @@ class InitProjectReuseTests(unittest.TestCase):
         self.assertEqual(self._init(), 0)
         for rel in (
             "updater/app_updater.py", "tools/init_project.py", "tools/keygen.py",
-            "tools/make_release.py", "tools/publish_release.py",
+            "tools/make_release.py", "tools/publish_release.py", "tools/bump_version.py",
+            "tools/self_test.py", "examples/main_with_autoupdate.py",
+            "examples/workflows/publish-release.yml", "tests/test_updater.py",
+            "tests/test_ed25519.py", "tests/test_release.py", "tests/test_windows_bat_smoke.py",
             "autoupdate.json", "autoupdate_config.py", "AUTOUPDATE.md",
+            ".gitignore", ".autoupdate-template.json",
         ):
             self.assertTrue((self.target / rel).is_file(), rel)
+        gi = (self.target / ".gitignore").read_text("utf-8")
+        for line in ("keys/", "*.key", "release/", "__pycache__/"):
+            self.assertIn(line, gi)
+        meta = json.loads((self.target / ".autoupdate-template.json").read_text("utf-8"))
+        self.assertEqual(meta["template_version"], au.__version__)
+        self.assertIn("updater/app_updater.py", meta["files"])
 
         cfg = json.loads((self.target / "autoupdate.json").read_text("utf-8"))
+        self.assertEqual(cfg["template_version"], au.__version__)
+        self.assertEqual(cfg["paths"]["client_config"], "autoupdate_config.py")
         self.assertEqual(cfg["app"]["name"], "NotesApp")
         self.assertEqual(cfg["app"]["exe"], "NotesApp.exe")
         self.assertEqual(cfg["paths"]["dist"], "dist/NotesApp")
@@ -115,6 +129,7 @@ class InitProjectReuseTests(unittest.TestCase):
     def test_publish_dry_run_builds_multi_source_manifests(self):
         self.assertEqual(self._init(), 0)
         self._make_dist("1.1.0")
+        self.assertEqual(bump_version.main(["1.1.0", "--config", str(self.target / "autoupdate.json")]), 0)
         self.assertEqual(publish_release.main([
             "--config", str(self.target / "autoupdate.json"),
             "--version", "1.1.0",
@@ -135,6 +150,7 @@ class InitProjectReuseTests(unittest.TestCase):
     def test_publish_source_filter_only_builds_selected(self):
         self.assertEqual(self._init(), 0)
         self._make_dist("1.2.0")
+        self.assertEqual(bump_version.main(["1.2.0", "--config", str(self.target / "autoupdate.json")]), 0)
         self.assertEqual(publish_release.main([
             "--config", str(self.target / "autoupdate.json"),
             "--version", "1.2.0",
@@ -147,6 +163,7 @@ class InitProjectReuseTests(unittest.TestCase):
     def test_publish_requires_token_for_real_run(self):
         self.assertEqual(self._init(), 0)
         self._make_dist("1.3.0")
+        self.assertEqual(bump_version.main(["1.3.0", "--config", str(self.target / "autoupdate.json")]), 0)
         saved = {k: os.environ.pop(k, None) for k in ("GITHUB_TOKEN", "GH_TOKEN")}
         try:
             with self.assertRaises(SystemExit):
@@ -226,6 +243,175 @@ class InitProjectReuseTests(unittest.TestCase):
         for m, u, _, _ in calls:
             if "gitee.com/api/v5" in u:
                 self.assertEqual(parse_qs(urlparse(u).query).get("access_token"), ["gitee-token"])
+
+    def test_publish_rejects_version_mismatch_and_bump_syncs_both(self):
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.1.0")
+        with self.assertRaises(SystemExit) as cm:
+            publish_release.main([
+                "--config", str(self.target / "autoupdate.json"),
+                "--version", "1.1.0", "--source", "github", "--dry-run",
+            ])
+        self.assertIn("版本不一致", str(cm.exception))
+        self.assertEqual(bump_version.main(["1.1.0", "--config", str(self.target / "autoupdate.json")]), 0)
+        cfg = json.loads((self.target / "autoupdate.json").read_text("utf-8"))
+        self.assertEqual(cfg["app"]["version"], "1.1.0")
+        text = (self.target / "autoupdate_config.py").read_text("utf-8")
+        self.assertIn('APP_VERSION = "1.1.0"', text)
+        self.assertEqual(publish_release.main([
+            "--config", str(self.target / "autoupdate.json"),
+            "--version", "1.1.0", "--source", "github", "--dry-run",
+        ]), 0)
+
+    def test_outside_sign_key_writes_relative_convention_and_env_fallback(self):
+        outside = self.tmp / "outside.key"
+        outside.write_text(secrets.token_hex(32), "utf-8")
+        # 清除 target 内原 key，避免 target 内默认路径存在
+        self.key.unlink()
+        self.assertEqual(init_project.main([
+            "--app", "NotesApp", "--exe", "NotesApp.exe", "--version", "1.0.0",
+            "--github-repo", "alice/NotesApp", "--sign-key", str(outside),
+            "--target", str(self.target),
+        ]), 0)
+        cfg = json.loads((self.target / "autoupdate.json").read_text("utf-8"))
+        self.assertEqual(cfg["paths"]["sign_key"], "keys/update_private.key")
+        self.assertNotIn(str(self.tmp), (self.target / "autoupdate.json").read_text("utf-8"))
+        self._make_dist("1.0.0")
+        saved = os.environ.get("AUTOUPDATE_SIGN_KEY")
+        os.environ["AUTOUPDATE_SIGN_KEY"] = str(outside)
+        try:
+            self.assertEqual(make_release.main([
+                "--config", str(self.target / "autoupdate.json"), "--version", "1.0.0",
+            ]), 0)
+        finally:
+            if saved is None:
+                os.environ.pop("AUTOUPDATE_SIGN_KEY", None)
+            else:
+                os.environ["AUTOUPDATE_SIGN_KEY"] = saved
+        manifest = json.loads((self.target / "release" / "latest.json").read_text("utf-8"))
+        self.assertIn("signature", manifest)
+
+    def test_gitignore_append_preserves_existing_and_is_idempotent(self):
+        (self.target / ".gitignore").write_text("dist/\nnode_modules/\n", "utf-8")
+        self.assertEqual(self._init(), 0)
+        gi1 = (self.target / ".gitignore").read_text("utf-8")
+        self.assertTrue(gi1.startswith("dist/\nnode_modules/\n"))
+        for line in ("keys/", "*.key", "release/", "__pycache__/"):
+            self.assertIn(line, gi1)
+        self.assertEqual(self._init("--force"), 0)
+        self.assertEqual((self.target / ".gitignore").read_text("utf-8"), gi1)
+
+    def test_config_prefix_creates_separate_beta_channel(self):
+        self.assertEqual(self._init(), 0)
+        base_before = (self.target / "autoupdate.json").read_bytes()
+        client_before = (self.target / "autoupdate_config.py").read_bytes()
+        self.assertEqual(self._init("--config-prefix", "beta"), 0)
+        beta_cfg = json.loads((self.target / "autoupdate-beta.json").read_text("utf-8"))
+        self.assertEqual(beta_cfg["paths"]["client_config"], "autoupdate_config_beta.py")
+        self.assertTrue((self.target / "autoupdate_config_beta.py").is_file())
+        self.assertTrue((self.target / "AUTOUPDATE_BETA.md").is_file())
+        self.assertEqual((self.target / "autoupdate.json").read_bytes(), base_before)
+        self.assertEqual((self.target / "autoupdate_config.py").read_bytes(), client_before)
+
+    def test_upgrade_overwrites_unmodified_and_skips_modified(self):
+        self.assertEqual(self._init(), 0)
+        updater = self.target / "updater" / "app_updater.py"
+        updater.write_text("# local modification\n", "utf-8")
+        tools_updater = self.target / "tools" / "publish_release.py"
+        tools_updater.write_text("# stale old template\n", "utf-8")
+        meta = json.loads((self.target / ".autoupdate-template.json").read_text("utf-8"))
+        meta["files"]["tools/publish_release.py"] = hashlib.sha256(b"# stale old template\n").hexdigest()
+        (self.target / ".autoupdate-template.json").write_text(json.dumps(meta), "utf-8")
+        with self.assertRaises(SystemExit):
+            init_project.main(["--target", str(self.target), "--upgrade"])
+        self.assertEqual(init_project.main(["--target", str(self.target), "--upgrade", "--force"]), 0)
+        self.assertEqual(updater.read_text("utf-8"), "# local modification\n")
+        self.assertEqual(
+            tools_updater.read_bytes(),
+            (init_project._ROOT / "tools" / "publish_release.py").read_bytes(),
+        )
+
+    def test_github_release_republish_handles_204_asset_delete(self):
+        calls = []
+
+        def fake_http(method, url, *, headers=None, data=None, timeout=120):
+            calls.append((method, url))
+            clean = url.split("?", 1)[0]
+            if method == "GET" and clean.endswith("/releases/tags/v1.1.0"):
+                return 200, b'{"id":99,"prerelease":true}'
+            if method == "PATCH" and clean.endswith("/releases/99"):
+                return 200, b'{"id":99}'
+            if method == "GET" and clean.endswith("/releases/99/assets"):
+                return 200, b'[{"id":5,"name":"NotesApp-1.1.0-win64.zip"},{"id":6,"name":"latest.json"}]'
+            if method == "DELETE" and "/releases/assets/" in clean:
+                return 204, b""
+            if method == "POST" and "uploads.github.com" in clean:
+                return 201, b'{"id":7}'
+            return 500, b"unexpected"
+
+        zip_path = self.tmp / "NotesApp-1.1.0-win64.zip"
+        zip_path.write_bytes(b"PK")
+        manifest_path = self.tmp / "latest.json"
+        manifest_path.write_text('{"version":"1.1.0"}', "utf-8")
+        old = publish_release._http_request
+        publish_release._http_request = fake_http
+        try:
+            publish_release.publish_github(
+                "alice/NotesApp", "v1.1.0", "1.1.0", "notes", [zip_path, manifest_path], "token"
+            )
+        finally:
+            publish_release._http_request = old
+        self.assertGreaterEqual(sum(1 for m, u in calls if m == "DELETE" and u.endswith("/assets/5")), 1)
+        self.assertEqual(sum(1 for m, u in calls if m == "POST" and "uploads.github.com" in u), 2)
+        patch_body = [c for c in calls if c[0] == "PATCH"]
+        self.assertTrue(patch_body)
+
+    def test_source_field_validation(self):
+        for bad in ("v/../", "v/", "a" * 20):
+            with self.assertRaises(SystemExit):
+                publish_release._validate_tag_prefix(bad)
+        for bad in ("../main", "/main", "a..b", "main branch"):
+            with self.assertRaises(SystemExit):
+                publish_release._validate_branch(bad)
+        for bad in ("../latest.json", "/update/latest.json", "update/../latest.json", "update/a.txt"):
+            with self.assertRaises(SystemExit):
+                publish_release._validate_manifest_path(bad)
+        self.assertEqual(publish_release._validate_manifest_path("update/latest-beta.json"),
+                         "update/latest-beta.json")
+
+    def test_skip_missing_token_returns_success(self):
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.0.0")
+        saved = {k: os.environ.pop(k, None) for k in ("GITHUB_TOKEN", "GH_TOKEN")}
+        try:
+            self.assertEqual(publish_release.main([
+                "--config", str(self.target / "autoupdate.json"),
+                "--version", "1.0.0", "--source", "github", "--skip-missing-tokens",
+            ]), 0)
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_verify_manifest_url_checks_version_and_sha(self):
+        manifest = self.tmp / "latest.json"
+        manifest.write_text('{"version":"1.0.0","sha256":"' + "a" * 64 + '","size":3}', "utf-8")
+        responses = [(200, b'{"version":"1.0.0","sha256":"' + b"b" * 64 + b'","size":3}'),
+                     (200, b'{"version":"1.0.0","sha256":"' + b"a" * 64 + b'","size":3}')]
+        calls = []
+
+        def fake_http(method, url, **kw):
+            calls.append(url)
+            return responses.pop(0)
+
+        old = publish_release._http_request
+        publish_release._http_request = fake_http
+        try:
+            publish_release._verify_manifest_url("https://example.com/latest.json", manifest, attempts=2, delay=0)
+        finally:
+            publish_release._http_request = old
+        self.assertEqual(len(calls), 2)
+        self.assertIn("_=", calls[0])
 
     def test_parse_helpers(self):
         self.assertEqual(init_project._validate("alice/Notes-App", init_project._REPO_RE, "repo"), "alice/Notes-App")

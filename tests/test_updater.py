@@ -129,6 +129,48 @@ class ManifestAndSignatureTests(UpdaterTestBase):
         self.assertIsNone(u.check(force=True))
         self.assertTrue(any("签名校验失败" in s for s in self.logs), self.logs)
 
+    def test_signature_verified_before_field_normalization(self):
+        m = self.build_release(signed=False)[0]
+        m["sha256"] = m["sha256"].upper()
+        m["version"] = "  " + m["version"] + "  "
+        m = sign(m)
+        self.write_manifest(m)
+        u = self.make_updater()
+        got = u.check(force=True)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["version"], "1.2.0")
+        self.assertEqual(got["sha256"], m["sha256"].lower())
+
+    def test_manifest_exe_mismatch_rejected(self):
+        self.write_manifest(self.build_release(exe="OtherApp.exe")[0])
+        u = self.make_updater()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("exe 名已变更" in s for s in self.logs), self.logs)
+
+    def test_all_sources_failure_sets_backoff_and_force_bypasses(self):
+        u = self.make_updater(manifest_path=self.src / "missing.json", failure_backoff=3600)
+        self.assertIsNone(u.check())
+        state = json.loads(u.state_file.read_text("utf-8"))
+        self.assertIn("last_failure", state)
+        self.assertNotIn("last_check", state)
+        n0 = len(self.logs)
+        self.assertIsNone(u.check())
+        self.assertEqual(len(self.logs), n0)
+        self.assertIsNone(u.check(force=True))
+        self.assertGreater(len(self.logs), n0)
+
+    def test_last_install_loop_guard_blocks_same_version(self):
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.result_file.write_text("status=ok\nfrom=1.0.0\nto=1.2.0\n", "utf-8")
+        res = u.consume_update_result()
+        self.assertTrue(res and res["ok"])
+        state = json.loads(u.state_file.read_text("utf-8"))
+        self.assertEqual(state["last_install"]["to"], "1.2.0")
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("已停止自动更新" in s for s in self.logs), self.logs)
+
     def test_unknown_key_id_rejected(self):
         m = sign(self.build_release(signed=False)[0], OTHER_SEED)
         self.write_manifest(m)
@@ -183,7 +225,8 @@ class ManifestAndSignatureTests(UpdaterTestBase):
 
 class UrlPolicyTests(UpdaterTestBase):
     def test_remote_rejects_local_and_http(self):
-        u = self.make_updater(manifest_path=self.src / "latest.json", allow_local_sources=False)
+        u = self.make_updater(manifest_path=self.src / "latest.json", allow_local_sources=True)
+        u.allow_local_sources = False
         u._manifest_base = "https://example.com/update/latest.json"
         with self.assertRaises(UpdateError):
             u._resolve("file:///etc/passwd")
@@ -214,10 +257,32 @@ class UrlPolicyTests(UpdaterTestBase):
         with self.assertRaises(UpdateError):
             u._resolve("../../evil.zip")
 
-    def test_local_source_requires_flag(self):
-        u = self.make_updater(allow_local_sources=False)
-        with self.assertRaises(UpdateError):
-            u._validate_url_policy(str(self.src / "latest.json"))
+    def test_local_source_requires_flag_at_construction(self):
+        with self.assertRaises(ValueError) as cm:
+            self.make_updater(allow_local_sources=False)
+        self.assertIn("不允许本地/文件更新源", str(cm.exception))
+
+    def test_unknown_scheme_and_bad_trusted_keys_rejected_at_construction(self):
+        with self.assertRaises(ValueError) as cm:
+            AutoUpdater(
+                "MyApp", "1.0.0", exe_name="MyApp.exe",
+                manifest_urls=["htps://example.com/latest.json"],
+                trusted_keys={KID: PUB.hex()},
+            )
+        self.assertIn("不支持的更新源协议", str(cm.exception))
+        for bad_keys in (
+            {"<key_id>": "a" * 64},
+            {"k": "zz"},
+            {KID: "<64位十六进制Ed25519公钥>"},
+            {"0" * 16: PUB.hex()},
+            {KID.upper(): PUB.hex()},
+        ):
+            with self.subTest(bad_keys=bad_keys), self.assertRaises(ValueError):
+                AutoUpdater(
+                    "MyApp", "1.0.0", exe_name="MyApp.exe",
+                    manifest_urls=[str(self.src / "latest.json")],
+                    allow_local_sources=True, trusted_keys=bad_keys,
+                )
 
 
 class DownloadExtractTests(UpdaterTestBase):
@@ -344,6 +409,14 @@ class LockAndCleanupTests(UpdaterTestBase):
             l1.release()
         l2 = au._InstanceLock(p).acquire()
         l2.release()
+
+    def test_lock_release_removes_from_held_locks(self):
+        p = self.tmp / "locks" / "instance.lock"
+        before = len(au._held_locks)
+        lock = au._InstanceLock(p).acquire()
+        self.assertEqual(len(au._held_locks), before + 1)
+        lock.release()
+        self.assertEqual(len(au._held_locks), before)
 
     def test_cleanup_removes_stale_bat_only(self):
         self.write_manifest(self.build_release()[0])
@@ -495,13 +568,27 @@ class InstallAndLockTests(UpdaterTestBase):
         u._manifest = {"version": version}
         return u, staging
 
+    def test_install_rejects_non_frozen_and_outside_staging(self):
+        u, staging = self.prepare_install()
+        with mock.patch.object(au, "_IS_WINDOWS", True):
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+        self.assertIn("frozen", str(cm.exception))
+        outside = self.tmp / "outside_staging"
+        outside.mkdir()
+        (outside / "MyApp.exe").write_bytes(b"new")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True):
+            with self.assertRaises(UpdateError) as cm:
+                u.install(outside)
+        self.assertIn("工作目录内", str(cm.exception))
+
     def test_install_preserves_previous_result_and_backup_and_uses_current_version(self):
         u, staging = self.prepare_install()
         u.work_dir.mkdir(parents=True, exist_ok=True)
         u.result_file.write_text("status=rolled_back\nfrom=1.0.0\nto=1.1.0\nrc=8\n", "utf-8")
         u.backup_dir.mkdir(parents=True, exist_ok=True)
         (u.backup_dir / "MyApp.exe").write_bytes(b"previous backup")
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au.subprocess, "Popen") as popen:
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au.subprocess, "Popen") as popen:
             bat = u.install(staging)
         self.assertTrue(u.result_file.exists())
         self.assertEqual(u.result_file.read_text("utf-8"), "status=rolled_back\nfrom=1.0.0\nto=1.1.0\nrc=8\n")
@@ -516,7 +603,7 @@ class InstallAndLockTests(UpdaterTestBase):
         manifest = self.build_release()[0]
         self.write_manifest(manifest)
         u._manifest = manifest
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au, "_write_bat", side_effect=OSError("disk full")):
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au, "_write_bat", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 u.install(staging)
         self.assertIsNone(u._instance_lock)
@@ -524,7 +611,7 @@ class InstallAndLockTests(UpdaterTestBase):
 
     def test_popen_failure_releases_lock_and_allows_retry(self):
         u, staging = self.prepare_install()
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au.subprocess, "Popen", side_effect=OSError("blocked by antivirus")):
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au.subprocess, "Popen", side_effect=OSError("blocked by antivirus")):
             with self.assertRaises(OSError):
                 u.install(staging)
         self.assertIsNone(u._instance_lock)
@@ -544,7 +631,7 @@ class InstallAndLockTests(UpdaterTestBase):
             calls.append(lock)
             return acquire(lock)
 
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au.subprocess, "Popen"), \
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au.subprocess, "Popen"), \
                 mock.patch.object(au._InstanceLock, "acquire", spy):
             u.download_and_install()
         self.assertEqual(len(calls), 1)
