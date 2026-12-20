@@ -2,6 +2,25 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.1] - 2026-12-20
+
+按《win-auto-update 四次复查报告》完成 P1/P2/P3 整改：修复主流程阻断、Windows 盘符回归与升级基线数据丢失，并收紧发布验证与 CLI 语义。
+
+### 修复
+- **P1-A dry-run → 发布阻断**：`publish_release.py` 在调用 `make_release` 前检查输出目录已有 manifest；同版本自动追加 `--republish`（dry-run 后立即正式发布/CI 重试可直接成功），更高版本仍默认拒绝。
+- **P1-B Windows 盘符本地源回归**：`_validate_url_policy` 在 scheme 判断前识别 `C:\...` / `D:/...` 盘符，按本地路径策略校验；`allow_local_sources=True` 可构造，False 明确报错；UNC 与 `file:///C:/...` 保持一致。
+- **P1-C 升级基线数据丢失**：`.autoupdate-template.json` 始终记录模板源哈希（不写磁盘实际哈希）；`--upgrade --force` 改为“保留本地修改并继续升级其他未改文件”，新增 `--overwrite-local` 才强制覆盖；本地修改不会变成新基线，下次升级仍判冲突。
+- **P2-D 按源回读校验**：GitHub 改用 Release API 校验 tag 的 zip/manifest 附件存在且大小一致（兼容 prerelease 与回填旧版本）；Gitee 改用 Contents API 解码比对 manifest 字节（绕过 raw CDN 缓存）；static 仍用 `manifest_url` 回读。
+- **P2-E key-id 约束**：`make_release.py` 移除 `--key-id`，`key_id` 固定为公钥指纹，与客户端构造期校验一致。
+- **P2-F staging 收紧**：`install()` 只接受 `work_dir/staging` 及其子目录，拒绝 `work_dir` 根、`download`、`backup`，避免 robocopy 污染安装目录或带入备份。
+- **P2-H 版本保护拆分**：`make_release.py` / `publish_release.py` 新增 `--republish` 与 `--allow-downgrade`；`--force` 仅保留为同版本重发弃用别名，不再允许降级；同版本默认拒绝（发布流程自动重发）。
+- **P2-G 模板细节**：`--upgrade` 按工程已登记文件集合升级（`--no-tests` 工程不补回 tests/examples/self_test）；`_COPY_EXTRA_FILES` 增加 `tests/test_init_and_publish.py`；`init_project` 收尾提示带 `--config <config_name>`；升级打印模板已移除但保留的文件。
+- **P2-I workflow**：测试通过后自动提交 `autoupdate.json` / `autoupdate_config.py` 版本同步并推送 `v<version>` tag，使 tag 指向的提交与 `APP_VERSION` 一致。
+- **P3 收尾**：循环防误装提示附带 `state.json` 路径与 `last_install` 清理方法，当前版本达到目标时自动清理；退避命中打印跳过日志；文档补充 `failure_backoff` 与 Gitee 清单提交噪音说明。
+
+### 测试
+- 新增回归：同目录 dry-run→publish、盘符/UNC 构造期校验、升级二次基线与 `--overwrite-local`、`--no-tests` 升级不新增 tests、prerelease GitHub API 回读、Gitee Contents API 回读、key-id 移除、staging 负例、`--republish`/`--allow-downgrade` 等；共 101 项通过（2 项 Windows-only 跳过），`ruff check .` 通过；`init_project` 生成的目标工程直接运行复制过去的测试同样 101 项通过。
+
 ## [1.4.0] - 2026-12-20
 
 按《win-auto-update 三次复查与优化建议》完成 P0/P1/P2 整改，重点解决版本漂移循环自更新、GitHub 复发布 204、开发态误覆盖与初始化卫生。

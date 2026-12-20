@@ -64,7 +64,7 @@ python tools/init_project.py --target "../$APP_NAME" --app "$APP_NAME" --exe "$A
   --github-repo "$REPO" --gitee-repo "$REPO" --sign-key "../$APP_NAME/keys/update_private.key"
 ```
 
-默认拒绝覆盖已存在的配置/工具，确认覆盖才加 `--force`；预览计划用 `--print-only`；已有工程升级模板用 `python tools/init_project.py --target <dir> --upgrade`（本地改过的文件需 `--force` 才覆盖）。
+默认拒绝覆盖已存在的配置/工具，确认覆盖才加 `--force`；预览计划用 `--print-only`；已有工程升级模板用 `python tools/init_project.py --target <dir> --upgrade`（本地改过的文件默认冲突；`--force` 保留本地修改并继续升级其他未改文件，只有 `--overwrite-local` 才覆盖本地修改，且需用户明确同意）。
 
 ### 4. 接入客户端
 
@@ -114,7 +114,7 @@ python tools/publish_release.py --version 1.0.0 --notes "首个版本"
 产物在 `release/<source>/`：`<App>-<version>-<platform>.zip` 与已签名 `latest.json`。
 - GitHub 源：脚本创建/更新 `v<version>` Release，并替换上传 zip 与 manifest；`manifest_url` 为 `releases/latest/download/latest.json`。
 - Gitee 源：脚本创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；zip URL 用 `zip_url_base` 展开为绝对地址。若 Gitee 尚未自动创建 tag，先 `git tag v<version> && git push gitee v<version>`。
-- `--source github` / `--source gitee` 只发布单源；`--dry-run` 只构建不联网；正式发布后自动回读各源 manifest 校验 `version/sha256/size`（`--no-verify` 可跳过），多源失败会最后汇总并提示补发命令。
+- `--source github` / `--source gitee` 只发布单源；`--dry-run` 只构建不联网；正式发布后按源回读校验：GitHub 查 Release API 附件、Gitee 查 Contents API（避开 raw CDN 缓存），static 回读 `manifest_url`（`--no-verify` 可跳过）；同版本会自动重发（`--republish`），降级必须显式 `--allow-downgrade`；多源失败会最后汇总并提示补发命令。
 - CI 中缺某源 token 时用 `--skip-missing-tokens` 告警跳过；`workflow` 示例会用环境变量传 notes，并先跑 `bump_version.py`。
 
 发布后检查清单：
@@ -132,7 +132,7 @@ python tools/publish_release.py --version 1.0.0 --notes "首个版本"
 - 远程更新源只允许 HTTPS；`http`/本地路径需显式开启不安全选项且仅限本地测试。
 - Gitee 社区版单个附件 ≤ 100MB；超出请改用静态源/Release 分卷或 GitHub。
 - 正式发布必须签名；`allow_unsigned=True` 只用于测试。
-- 用户确认参数前不要擅自覆盖已有 `autoupdate.json` / 工具文件；`--force` 只在明确同意后使用。
+- 用户确认参数前不要擅自覆盖已有 `autoupdate.json` / 工具文件；初始化 `--force` 与升级 `--overwrite-local` 只在明确同意后使用（升级 `--force` 只表示保留本地修改并继续）。
 
 ## 参考文件
 

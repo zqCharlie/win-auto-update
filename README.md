@@ -84,14 +84,14 @@ python tools/publish_release.py --version 1.0.0 --notes "修复若干问题"
 
 `publish_release.py` 按 `autoupdate.json` 的 `sources` 逐源构建并发布：
 - `github-release`：用 `GITHUB_TOKEN`/`GH_TOKEN` 创建/更新 Release，替换上传 zip 与 `latest.json`；
-- `gitee-release`：用 `GITEE_TOKEN` 创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；
+- `gitee-release`：用 `GITEE_TOKEN` 创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；每次发布会向目标分支提交一条 `chore: 更新 ... 更新清单` 提交（预期行为，可用 source `branch` 指向独立分支隔离）；
 - `static`：只生成产物并打印手动上传提示（OSS/COS/自建静态站点）。
 
-发布前会校验版本一致性（不一致直接拒绝并提示先跑 `bump_version.py`）；正式发布完成后逐源回读 `manifest_url` 核对 `version/sha256/size`（`--no-verify` 可跳过）；多源部分失败会最后汇总，并提示 `--source <name> --force` 补发；CI 可用 `--skip-missing-tokens` 在缺少某源 token 时告警跳过。
+发布前会校验版本一致性（不一致直接拒绝并提示先跑 `bump_version.py`）；同版本重发自动按 `--republish` 处理（dry-run 后直接正式发布不会失败），更低版本默认拒绝，只有显式 `--allow-downgrade` 才允许；正式发布后按源回读校验：GitHub 查 Release API 附件（兼容 prerelease/回填旧版本），Gitee 查 Contents API 内容（绕过 raw CDN 缓存），static 仍回读 `manifest_url`（`--no-verify` 可跳过）；多源部分失败会最后汇总并提示 `--source <name>` 补发；CI 可用 `--skip-missing-tokens` 在缺少某源 token 时告警跳过。
 
 5. 本地端到端自测（无需外网 / 真实 exe）：`python tools/self_test.py`；单元测试：`python -m unittest discover -s tests -v`；静态检查：`ruff check .`。
 
-6. 升级已接入工程的模板文件（默认不覆盖本地改过的文件）：`python tools/init_project.py --target . --upgrade`；确认强制覆盖加 `--force`，只看计划加 `--print-only`。
+6. 升级已接入工程的模板文件（默认不覆盖本地改过的文件）：`python tools/init_project.py --target . --upgrade`；本地有改动时加 `--force` 表示保留本地修改并继续升级其他未改文件，只有明确要覆盖本地修改时才加 `--overwrite-local`；只看计划加 `--print-only`。
 
 > beta 通道提示：GitHub 的 `releases/latest` 只指向非 prerelease，beta 版本请使用 Gitee/static 源或独立清单地址；可用 `init_project.py --config-prefix beta` 生成 `autoupdate-beta.json` / `autoupdate_config_beta.py`，避免覆盖稳定通道配置。
 
@@ -99,7 +99,7 @@ python tools/publish_release.py --version 1.0.0 --notes "修复若干问题"
 
 ## 多数据源（如实说明）
 
-`manifest_urls` 中的源会被**并发探测**（上次成功的源优先调度）：单源超时 `source_timeout`（默认 5s），总预算 `check_budget`（默认 8s）；返回结果中取**版本号最高**的一个。某个源失败（断网/404/签名失败/格式错误）只记脱敏日志并跳过；全部失败返回 `None` 且不记节流时间。效果是「多源取最新、单源故障自动兜底」，而不是严格的「主源失败才用备源」。
+`manifest_urls` 中的源会被**并发探测**（上次成功的源优先调度）：单源超时 `source_timeout`（默认 5s），总预算 `check_budget`（默认 8s）；返回结果中取**版本号最高**的一个。某个源失败（断网/404/签名失败/格式错误）只记脱敏日志并跳过；全部失败返回 `None` 且不记节流时间，并在随后 `failure_backoff` 窗口内打印跳过日志（`force=True` 可立即重试）。效果是「多源取最新、单源故障自动兜底」，而不是严格的「主源失败才用备源」。
 
 - 全部源失败时记录 `last_failure` 并做短退避（默认 600 秒，`force=True` 可绕过），不污染成功节流 `last_check`；
 - 相对 `url` 相对于「提供该 manifest 的源」解析；
