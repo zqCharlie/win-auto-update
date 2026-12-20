@@ -9,10 +9,15 @@ exe 自己完成：检查 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 由�
 用法（主程序里）：
     from app_updater import AutoUpdater
 
+支持多数据源（如 Gitee 主源 + GitHub 备源），按顺序询问、取最高版本、失败自动跳过：
+
     updater = AutoUpdater(
         app_name="MyApp",
         current_version="1.2.0",
-        manifest_url="https://github.com/<user>/<repo>/releases/latest/download/latest.json",
+        manifest_urls=[
+            "https://gitee.com/<gitee-user>/<repo>/raw/main/update/latest.json",
+            "https://github.com/<user>/<repo>/releases/latest/download/latest.json",
+        ],
         log=print,
     )
     updater.cleanup()                      # 每次启动调用：清理上一轮残留
@@ -42,7 +47,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 __all__ = ["AutoUpdater", "UpdateError", "UpdateCancelled", "parse_version", "render_apply_bat"]
 
@@ -151,8 +156,9 @@ class AutoUpdater:
         self,
         app_name: str,
         current_version: str,
-        manifest_url: str,
+        manifest_url: Optional[str] = None,
         *,
+        manifest_urls: Optional[Sequence[str]] = None,
         exe_name: Optional[str] = None,
         check_interval: int = 24 * 3600,
         timeout: int = 15,
@@ -160,7 +166,18 @@ class AutoUpdater:
     ) -> None:
         self.app_name = app_name
         self.current_version = current_version
-        self.manifest_url = manifest_url
+
+        # 数据源可以是单个 manifest_url，也可以是多源 manifest_urls；去重并保持顺序
+        sources = []
+        for item in ([manifest_url] if manifest_url else []) + list(manifest_urls or []):
+            item = str(item).strip()
+            if item and item not in sources:
+                sources.append(item)
+        if not sources:
+            raise ValueError("至少需要一个更新源：manifest_url 或 manifest_urls")
+        self.manifest_urls = sources
+        self.manifest_url = sources[0]  # 兼容旧代码 / 旧的单源属性
+        self._manifest_base = sources[0]  # 当前 manifest 实际来自哪个源（用于解析相对 url）
         self.check_interval = check_interval
         self.timeout = timeout
         self._log = log or (lambda _msg: None)
@@ -185,7 +202,7 @@ class AutoUpdater:
         scheme = urllib.parse.urlsplit(url).scheme.lower()
         if scheme in ("http", "https", "file") or url.startswith("\\\\") or (len(url) > 1 and url[1] == ":"):
             return url
-        base = self.manifest_url
+        base = self._manifest_base or self.manifest_url
         if urllib.parse.urlsplit(base).scheme.lower() in ("http", "https", "file"):
             return urllib.parse.urljoin(base, url)
         return str(Path(base).parent / url)
@@ -233,8 +250,27 @@ class AutoUpdater:
             pass
 
     # ------------------------------------------------------------------ 检查
+    def _fetch_manifest(self, source: str) -> dict:
+        stream, _ = self._open_url(source)
+        try:
+            raw = stream.read()
+        finally:
+            stream.close()
+        manifest = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(manifest, dict) or not manifest.get("version") or not manifest.get("url"):
+            raise ValueError("latest.json 格式不正确")
+        return manifest
+
     def check(self, *, force: bool = False) -> Optional[dict]:
         """检查更新。有新版本返回 manifest 字典；否则返回 None。不抛异常。
+
+        多数据源行为：
+        - 逐个询问 manifest_urls 中的所有源（上次可用的源优先），取版本号最高的结果；
+          这样某个镜像同步滞后时，不会盖住另一个源上更新的版本；
+        - 某个源失败（断网/超时/404/格式错误）只记日志并跳过，不影响其它源；
+        - 全部源都失败：返回 None，且不更新节流时间（下次启动会再试）；
+        - 只要有一个源成功：记住它（state.preferred_source），下次优先请求它；
+        - 返回的 manifest 里的相对 url 会相对于「提供该 manifest 的源」解析。
 
         默认按 check_interval（24h）节流；force=True 立即重新检查（例如用户点了「检查更新」）。
         """
@@ -247,32 +283,46 @@ class AutoUpdater:
             except (TypeError, ValueError):
                 pass
 
-        try:
-            stream, _ = self._open_url(self.manifest_url)
+        preferred = state.get("preferred_source")
+        ordered = ([preferred] if preferred in self.manifest_urls else []) + [
+            u for u in self.manifest_urls if u != preferred
+        ]
+
+        best = None   # (version_tuple, manifest, source)
+        first_ok = None
+        for source in ordered:
             try:
-                raw = stream.read()
-            finally:
-                stream.close()
-            manifest = json.loads(raw.decode("utf-8-sig"))
-        except Exception as exc:
-            self._log(f"[update] 检查更新失败: {exc}")
+                manifest = self._fetch_manifest(source)
+            except Exception as exc:
+                self._log(f"[update] 更新源不可用: {source} ({exc})")
+                continue
+            if first_ok is None:
+                first_ok = source
+            ver = parse_version(str(manifest["version"]))
+            if best is None or ver > best[0]:
+                best = (ver, manifest, source)
+
+        if best is None:
+            self._log("[update] 所有更新源都不可用")
             return None
 
-        if not isinstance(manifest, dict) or not manifest.get("version") or not manifest.get("url"):
-            self._log("[update] latest.json 格式不正确")
-            return None
+        ver, manifest, source = best
+        is_newer = ver > parse_version(self.current_version)
 
-        # 只有成功连上更新源才记时间；断网时下次启动会再试
+        # 只有至少一个源成功才记时间；全部失败时下次启动会再试
         state["last_check"] = now
+        state["preferred_source"] = source if is_newer else first_ok
         self._save_state(state)
 
-        if parse_version(str(manifest["version"])) <= parse_version(self.current_version):
+        if not is_newer:
             return None
 
         min_version = manifest.get("min_version")
         if min_version and parse_version(self.current_version) < parse_version(str(min_version)):
             manifest["mandatory"] = True  # 当前版本太旧，必须更新
+        manifest["source"] = source      # 记录来源，便于日志/排查
         self._manifest = manifest
+        self._manifest_base = source     # 相对 url 按提供该 manifest 的源解析
         return manifest
 
     # ------------------------------------------------------------------ 下载
