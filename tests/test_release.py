@@ -1,21 +1,22 @@
-# -*- coding: utf-8 -*-
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 _ROOT = Path(__file__).resolve().parents[1]
 for p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import app_updater as au  # noqa: E402
-import keygen  # noqa: E402
-import make_release  # noqa: E402
+import app_updater as au
+import keygen
+import make_release
 
 
 class MakeReleaseTests(unittest.TestCase):
@@ -80,11 +81,10 @@ class MakeReleaseTests(unittest.TestCase):
 
     def test_invalid_version_rejected(self):
         for bad in ["v", "", "1.2", "..", "1.2.3/../../x", "1.2.3\\x"]:
-            with self.subTest(version=bad):
-                with self.assertRaises(SystemExit):
-                    make_release.main([
-                        "--app", "MyApp", "--version", bad, "--src", str(self.dist), "--out", str(self.out)
-                    ])
+            with self.subTest(version=bad), self.assertRaises(SystemExit):
+                make_release.main([
+                    "--app", "MyApp", "--version", bad, "--src", str(self.dist), "--out", str(self.out)
+                ])
 
     def test_optional_v_prefix_normalized(self):
         rc, _, _ = self.run_release("--version", "v1.3.0")
@@ -99,9 +99,8 @@ class MakeReleaseTests(unittest.TestCase):
             ["--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist), "--manifest-name", "../x.json"],
             ["--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist), "--min-version", "bad"],
         ):
-            with self.subTest(argv=argv):
-                with self.assertRaises(SystemExit):
-                    make_release.main(argv + ["--out", str(self.out)])
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                make_release.main(argv + ["--out", str(self.out)])
 
     def test_non_exe_src_rejected(self):
         txt = self.tmp / "notes.txt"
@@ -168,6 +167,86 @@ class MakeReleaseTests(unittest.TestCase):
         finally:
             make_release.GITEE_MAX_FILE_BYTES = old_limit
 
+
+
+    def test_semver_prerelease_release_order(self):
+        rc, _, _ = self.run_release("--version", "1.2.0-beta.1")
+        self.assertEqual(rc, 0)
+        # 1.2.0-beta.2 > 1.2.0-beta.1，应允许
+        rc, _, _ = self.run_release("--version", "1.2.0-beta.2")
+        self.assertEqual(rc, 0)
+        # 正式版 1.2.0 > 任意 1.2.0 预发布
+        rc, _, _ = self.run_release("--version", "1.2.0")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads((self.out / "latest.json").read_text("utf-8"))["version"], "1.2.0")
+
+    def test_min_version_above_version_rejected(self):
+        _, msg, _ = self.run_release("--version", "1.2.0", "--min-version", "1.3.0", expect_fail=True)
+        self.assertIn("--min-version", msg)
+        rc, _, _ = self.run_release("--version", "1.2.0", "--min-version", "1.2.0-beta.1")
+        self.assertEqual(rc, 0)
+
+    def test_manifest_size_and_client_limits_enforced(self):
+        _, msg, _ = self.run_release("--notes", "x" * (make_release.MAX_MANIFEST_BYTES + 10), expect_fail=True)
+        self.assertIn("manifest 大小", msg)
+
+        old_entries = make_release.MAX_EXTRACT_ENTRIES
+        make_release.MAX_EXTRACT_ENTRIES = 1
+        try:
+            _, msg, _ = self.run_release(expect_fail=True)
+            self.assertIn("条目数", msg)
+        finally:
+            make_release.MAX_EXTRACT_ENTRIES = old_entries
+
+        old_bytes = make_release.MAX_EXTRACT_BYTES
+        make_release.MAX_EXTRACT_BYTES = 1
+        try:
+            _, msg, _ = self.run_release(expect_fail=True)
+            self.assertIn("总大小", msg)
+        finally:
+            make_release.MAX_EXTRACT_BYTES = old_bytes
+
+    def test_safe_order_keeps_old_manifest_and_zip_when_manifest_replace_fails(self):
+        self.run_release()
+        old_manifest = (self.out / "latest.json").read_bytes()
+        old_zip = self.out / "MyApp-1.2.0-win64.zip"
+        self.assertTrue(old_zip.is_file())
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            if str(dst).endswith("latest.json"):
+                raise OSError("simulated crash before manifest replace")
+            return real_replace(src, dst)
+
+        with mock.patch.object(make_release.os, "replace", side_effect=flaky_replace):
+            with self.assertRaises(OSError):
+                make_release.main([
+                    "--app", "MyApp", "--version", "1.3.0", "--src", str(self.dist),
+                    "--out", str(self.out),
+                ])
+        self.assertEqual((self.out / "latest.json").read_bytes(), old_manifest)
+        self.assertTrue(old_zip.is_file())
+        self.assertEqual(json.loads((self.out / "latest.json").read_text("utf-8"))["version"], "1.2.0")
+
+    def test_single_file_src_exclude_rejected(self):
+        exe = self.dist / "MyApp.exe"
+        with self.assertRaises(SystemExit) as cm:
+            make_release.main([
+                "--app", "MyApp", "--version", "1.2.0", "--src", str(exe),
+                "--out", str(self.out), "--exclude", "MyApp.exe",
+            ])
+        self.assertIn("--exclude", str(cm.exception))
+
+    def test_symlink_in_src_rejected(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret", "utf-8")
+        link = self.dist / "linked.txt"
+        try:
+            os.symlink(outside, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("当前平台无法创建符号链接")
+        _, msg, _ = self.run_release(expect_fail=True)
+        self.assertIn("符号链接", msg)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 import os
 import sys
 import unittest
@@ -8,7 +7,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "updater") not in sys.path:
     sys.path.insert(0, str(_ROOT / "updater"))
 
-import app_updater as au  # noqa: E402
+import app_updater as au
 
 
 class Ed25519Tests(unittest.TestCase):
@@ -52,10 +51,10 @@ class Ed25519Tests(unittest.TestCase):
 
     def test_cross_check_with_cryptography_if_available(self):
         try:
+            from cryptography.hazmat.primitives import serialization
             from cryptography.hazmat.primitives.asymmetric.ed25519 import (
                 Ed25519PrivateKey,
             )
-            from cryptography.hazmat.primitives import serialization
         except Exception:
             self.skipTest("cryptography 未安装")
         seed = os.urandom(32)

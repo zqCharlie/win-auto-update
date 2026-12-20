@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 import hashlib
 import json
 import os
@@ -11,14 +10,15 @@ import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 _ROOT = Path(__file__).resolve().parents[1]
 for p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import app_updater as au  # noqa: E402
-from app_updater import AutoUpdater, UpdateCancelled, UpdateError  # noqa: E402
+import app_updater as au
+from app_updater import AutoUpdater, UpdateCancelled, UpdateError
 
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
 PUB = au.ed25519_publickey(SEED)
@@ -400,10 +400,12 @@ class LockAndCleanupTests(UpdaterTestBase):
         self.assertIn("status=rolled_back", text)
         self.assertIn("status=rollback_failed", text)
         self.assertIn('if %RC% LSS 8 if exist "%APPDIR%\\%EXENAME%" goto ok', text)
-        # 回滚分支不得启动新版
+        # 回滚分支只允许从回滚后的安装目录启动旧版，绝不能启动 staging 里的新版
         start = text.index(":rollback")
         end = text.index(":end", start)
-        self.assertNotIn('start ""', text[start:end])
+        rollback_block = text[start:end]
+        self.assertNotIn("STAGING", rollback_block)
+        self.assertIn('start "" "%APPDIR%\\%EXENAME%"', rollback_block)
         # 成功分支才写 status=ok 并启动
         ok_block = text[text.index(":ok"):text.index(":backup_failed")]
         self.assertIn("status=ok", ok_block)
@@ -413,6 +415,254 @@ class LockAndCleanupTests(UpdaterTestBase):
         # 失败结果文件与日志保留，不会只在失败时删脚本前静默
         self.assertIn('set "RESULT=', text)
         self.assertIn('set "LOG=', text)
+        # 真实 1 秒/轮等待，且超时安全中止、不触碰安装目录
+        self.assertIn("if %TRIES% GEQ 60 goto wait_timeout", text)
+        self.assertIn("ping -n 2 127.0.0.1 >nul", text)
+        wait_block = text[text.index(":wait\r\n"):text.index(":backup\r\n")]
+        self.assertNotIn("robocopy", wait_block)
+        timeout_block = text[text.index(":wait_timeout\r\n"):text.index(":rollback\r\n")]
+        self.assertIn("status=wait_timeout", timeout_block)
+        self.assertNotIn("robocopy", timeout_block)
+        self.assertNotIn('start ""', timeout_block)
+
+    def test_bat_rejects_injected_versions(self):
+        with self.assertRaises(ValueError):
+            au.render_apply_bat(
+                r"C:\App", r"C:\Stage", 1, "MyApp.exe", True,
+                from_version="1.0.0 & calc", to_version="1.2.0",
+            )
+        with self.assertRaises(ValueError):
+            au.render_apply_bat(
+                r"C:\App", r"C:\Stage", 1, "MyApp.exe", True,
+                from_version="1.0.0", to_version="1.2.0) & calc",
+            )
+
+
+class VersionTests(unittest.TestCase):
+    def test_semver_order_and_build_ignored(self):
+        v = au.parse_version
+        self.assertLess(v("1.2.0-beta.1"), v("1.2.0-beta.2"))
+        self.assertLess(v("1.2.0-beta.2"), v("1.2.0"))
+        self.assertLess(v("1.2.0-alpha"), v("1.2.0-alpha.1"))
+        self.assertLess(v("1.2.0-1"), v("1.2.0-alpha"))
+        self.assertEqual(v("1.2.3+build.7"), v("1.2.3"))
+        self.assertGreater(v("1.10.0"), v("1.9.9"))
+        for bad in ("1.2", "1.2.0-", "1.2.0-beta..1", "1.2.0 & calc"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                v(bad)
+
+
+class ConstructorAndSemverUpdateTests(UpdaterTestBase):
+    def test_invalid_current_version_and_app_name_rejected(self):
+        for bad_version in ("1.0.0 & calc", "1.2", "1.2.0-+", ""):
+            with self.subTest(bad_version=bad_version):
+                with self.assertRaises(ValueError):
+                    AutoUpdater("MyApp", bad_version, manifest_urls=[str(self.src / "latest.json")], allow_local_sources=True)
+        for bad_app in ("My App", "../x", "MyApp&calc", "", "a" * 65):
+            with self.subTest(bad_app=bad_app), self.assertRaises(ValueError):
+                AutoUpdater(bad_app, "1.0.0", manifest_urls=[str(self.src / "latest.json")], allow_local_sources=True)
+
+    def test_prerelease_update_ordering(self):
+        self.write_manifest(self.build_release(version="1.2.0-beta.2")[0])
+        u_beta = AutoUpdater(
+            "MyApp", "1.2.0-beta.1", exe_name="MyApp.exe",
+            manifest_urls=[str(self.src / "latest.json")],
+            allow_local_sources=True, trusted_keys={KID: PUB.hex()}, log=self.logs.append,
+        )
+        self.assertIsNotNone(u_beta.check(force=True))
+        u_stable = AutoUpdater(
+            "MyApp", "1.2.0", exe_name="MyApp.exe",
+            manifest_urls=[str(self.src / "latest.json")],
+            allow_local_sources=True, trusted_keys={KID: PUB.hex()}, log=self.logs.append,
+        )
+        self.assertIsNone(u_stable.check(force=True))
+
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        self.assertIsNotNone(u_beta.check(force=True))
+
+
+class InstallAndLockTests(UpdaterTestBase):
+    def prepare_install(self, version="2.0.0"):
+        self.write_manifest(self.build_release(version=version)[0])
+        u = self.make_updater()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        staging = u.work_dir / "staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / "MyApp.exe").write_bytes(b"new exe")
+        u._manifest = {"version": version}
+        return u, staging
+
+    def test_install_preserves_previous_result_and_backup_and_uses_current_version(self):
+        u, staging = self.prepare_install()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.result_file.write_text("status=rolled_back\nfrom=1.0.0\nto=1.1.0\nrc=8\n", "utf-8")
+        u.backup_dir.mkdir(parents=True, exist_ok=True)
+        (u.backup_dir / "MyApp.exe").write_bytes(b"previous backup")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au.subprocess, "Popen") as popen:
+            bat = u.install(staging)
+        self.assertTrue(u.result_file.exists())
+        self.assertEqual(u.result_file.read_text("utf-8"), "status=rolled_back\nfrom=1.0.0\nto=1.1.0\nrc=8\n")
+        self.assertEqual((u.backup_dir / "MyApp.exe").read_bytes(), b"previous backup")
+        bat_data = bat.read_bytes()
+        self.assertIn(b'FROMVER=1.0.0', bat_data)
+        self.assertNotIn(b'FROMVER=1.1.0', bat_data)
+        popen.assert_called_once()
+
+    def test_install_failure_releases_lock_so_same_instance_can_download_again(self):
+        u, staging = self.prepare_install()
+        manifest = self.build_release()[0]
+        self.write_manifest(manifest)
+        u._manifest = manifest
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au, "_write_bat", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                u.install(staging)
+        self.assertIsNone(u._instance_lock)
+        self.assertTrue(u.download().is_file())
+
+    def test_popen_failure_releases_lock_and_allows_retry(self):
+        u, staging = self.prepare_install()
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au.subprocess, "Popen", side_effect=OSError("blocked by antivirus")):
+            with self.assertRaises(OSError):
+                u.install(staging)
+        self.assertIsNone(u._instance_lock)
+        self.assertTrue(au._InstanceLock(u.lock_file).acquire().release() is None)
+
+    def test_download_and_install_acquires_lock_once(self):
+        self.write_manifest(self.build_release(version="2.0.0")[0])
+        u = self.make_updater()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old")
+        u._manifest = self.build_release(version="2.0.0")[0]
+        acquire = au._InstanceLock.acquire
+        calls = []
+
+        def spy(lock):
+            calls.append(lock)
+            return acquire(lock)
+
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(au.subprocess, "Popen"), \
+                mock.patch.object(au._InstanceLock, "acquire", spy):
+            u.download_and_install()
+        self.assertEqual(len(calls), 1)
+        self.assertIsNotNone(u._instance_lock)
+
+    def test_cleanup_skips_when_another_instance_holds_lock(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        part = u.work_dir / "download" / "in-progress.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"partial")
+        staging_file = u.work_dir / "staging" / "MyApp.exe"
+        staging_file.parent.mkdir(parents=True, exist_ok=True)
+        staging_file.write_bytes(b"staged")
+        other = au._InstanceLock(u.lock_file).acquire()
+        try:
+            u.cleanup()
+            self.assertTrue(part.exists())
+            self.assertTrue(staging_file.exists())
+        finally:
+            other.release()
+        u.cleanup()
+        self.assertFalse(part.exists())
+        self.assertFalse(staging_file.exists())
+
+    def test_consume_result_filters_invalid_versions(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.result_file.write_text("status=rolled_back\nfrom=1.0.0 & calc\nto=1.2.0\n", "utf-8")
+        res = u.consume_update_result()
+        self.assertNotIn("from", res)
+        self.assertEqual(res["to"], "1.2.0")
+
+
+class UrlRedirectAndZipNameTests(UpdaterTestBase):
+    def _serve(self):
+        state = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redirect-file":
+                    self.send_response(302)
+                    self.send_header("Location", "file:///etc/hosts")
+                    self.end_headers()
+                    return
+                if self.path == "/redirect-http":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/other")
+                    self.end_headers()
+                    return
+                state["accept_encoding"] = self.headers.get("Accept-Encoding")
+                body = b"hello"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, state
+
+    def test_redirect_to_file_rejected_and_identity_header_sent(self):
+        server, state = self._serve()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            u = self.make_updater(allow_insecure_http=True, allow_local_sources=True)
+            with self.assertRaises(UpdateError) as cm:
+                u._open_url(base + "/redirect-file")
+            self.assertIn("重定向", str(cm.exception))
+            stream, _ = u._open_url(base + "/ok")
+            self.assertEqual(stream.read(), b"hello")
+            stream.close()
+            self.assertEqual(state.get("accept_encoding"), "identity")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_https_to_http_redirect_rejected_by_handler(self):
+        u = self.make_updater(allow_insecure_http=True)
+
+        class Req:
+            full_url = "https://example.com/a"
+            headers = {}
+
+        handler = au._PolicyRedirectHandler(u._validate_url_policy)
+        with self.assertRaises(UpdateError) as cm:
+            handler.redirect_request(Req(), None, 302, "Found", {}, "http://example.com/b")
+        self.assertIn("https", str(cm.exception))
+
+    def test_extract_rejects_windows_dangerous_names(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        for bad in ("MyApp.exe ", "dir./x.txt", "CON", "sub/NUL.txt", "foo:bar", "a//b.txt"):
+            with self.subTest(bad=bad):
+                p = make_zip(self.tmp / "badname.zip", {"MyApp.exe": b"MZ", bad: b"x"})
+                u._zip_path = p
+                with self.assertRaises(UpdateError):
+                    u.extract()
+
+    def test_extract_rejects_casefold_duplicate_entries(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        p = self.tmp / "dup.zip"
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with zipfile.ZipFile(p, "w") as zf:
+                zf.writestr("MyApp.exe", b"MZ")
+                zf.writestr("myapp.exe", b"MZ2")
+        u._zip_path = p
+        with self.assertRaises(UpdateError) as cm:
+            u.extract()
+        self.assertIn("重复", str(cm.exception))
 
 
 class ConcurrentProbeTests(UpdaterTestBase):
@@ -420,7 +670,7 @@ class ConcurrentProbeTests(UpdaterTestBase):
         self.write_manifest(self.build_release()[0])
 
         class SlowHandler(BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802
+            def do_GET(self):
                 time.sleep(2.0)
                 try:
                     self.send_response(200)
