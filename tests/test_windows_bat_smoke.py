@@ -26,7 +26,7 @@ class WindowsBatIntegrationTests(unittest.TestCase):
         self.work.mkdir()
         (self.app / "MyApp.exe").write_bytes(b"old exe")
         (self.app / "old_only.txt").write_text("old", "utf-8")
-        (self.staging / "MyApp.exe").write_bytes(b"new exe")
+        (self.staging / "MyApp.exe").write_bytes(b"new exe v2")
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -49,7 +49,7 @@ class WindowsBatIntegrationTests(unittest.TestCase):
         proc.wait(timeout=10)
         result = self._run_bat(pid, wait_seconds=10)
         self.assertIn("status=ok", result)
-        self.assertEqual((self.app / "MyApp.exe").read_bytes(), b"new exe")
+        self.assertEqual((self.app / "MyApp.exe").read_bytes(), b"new exe v2")
         self.assertFalse((self.app / "old_only.txt").exists())
         self.assertEqual((self.work / "backup" / "MyApp.exe").read_bytes(), b"old exe")
         self.assertTrue((self.work / "apply.log").exists())

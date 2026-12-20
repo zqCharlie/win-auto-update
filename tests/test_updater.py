@@ -395,6 +395,7 @@ class LockAndCleanupTests(UpdaterTestBase):
         )
         self.assertIn("\r\n", text)
         self.assertIn(r'robocopy "%APPDIR%" "%BACKUP%"', text)
+        self.assertIn(r'robocopy "%STAGING%" "%APPDIR%" /E /PURGE /IS', text)
         self.assertIn(":backup_failed", text)
         self.assertIn(":rollback", text)
         self.assertIn("status=rolled_back", text)
