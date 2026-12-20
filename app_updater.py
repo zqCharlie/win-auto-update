@@ -213,7 +213,7 @@ class AutoUpdater:
             local = urllib.request.url2pathname(local)
         elif len(scheme) == 1:  # Windows 盘符 C:\...
             local = url
-        else:  # UNC \\\\server\\share\\... 或普通本地路径
+        else:  # UNC \\server\share\... 或普通本地路径
             local = url
         p = Path(local)
         return open(p, "rb"), p.stat().st_size
