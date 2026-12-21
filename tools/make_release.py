@@ -36,6 +36,8 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
+import unicodedata
 import urllib.parse
 import zipfile
 from datetime import datetime, timezone
@@ -58,6 +60,7 @@ from app_updater import (
     parse_version,
     public_key_id,
     validate_exe_name,
+    validate_manifest_name,
 )
 
 GITEE_MAX_FILE_BYTES = 100 * 1024 * 1024  # Gitee 社区版单附件 100MB
@@ -130,25 +133,30 @@ def _should_exclude(rel: Path, patterns: list) -> bool:
     return False
 
 
-def _warn_sensitive_file(rel: Path, warned: set) -> None:
+def _warn_sensitive_file(rel: Path, warned: set, fail_on_sensitive: bool = False) -> None:
     suffix = rel.suffix.lower()
     if suffix in _WARN_SUFFIXES and suffix not in warned:
         warned.add(suffix)
-        print(f"[warn] 更新包内包含疑似配置/数据文件: {rel.as_posix()}，请确认用户数据未放在安装目录")
+        msg = f"更新包内包含疑似配置/数据文件: {rel.as_posix()}，请确认用户数据未放在安装目录"
+        if fail_on_sensitive:
+            raise SystemExit(f"[error] {msg}（--fail-on-sensitive 已启用）")
+        print(f"[warn] {msg}")
 
 
-def make_zip(src: Path, dst: Path, patterns: list | None = None) -> list:
+def make_zip(src: Path, dst: Path, patterns: list | None = None, *, fail_on_sensitive: bool = False) -> list:
     """zip 内保持 exe 在根层级；返回写入的相对路径列表。"""
     patterns = patterns or []
     dst.parent.mkdir(parents=True, exist_ok=True)
     names = []
     warned = set()
+    if src.is_file() and src.is_symlink():
+        raise SystemExit(f"--src 是符号链接，拒绝打包: {src}")
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         if src.is_file():
             rel = Path(src.name)
             if _should_exclude(rel, patterns):
                 raise SystemExit(f"--exclude 排除了唯一输入文件: {src.name}")
-            _warn_sensitive_file(rel, warned)
+            _warn_sensitive_file(rel, warned, fail_on_sensitive)
             zf.write(src, src.name)
             names.append(src.name)
         else:
@@ -166,7 +174,7 @@ def make_zip(src: Path, dst: Path, patterns: list | None = None) -> list:
                 resolved = p.resolve()
                 if src_root != resolved and src_root not in resolved.parents:
                     raise SystemExit(f"源文件越出了 --src 目录，拒绝打包: {p}")
-                _warn_sensitive_file(rel, warned)
+                _warn_sensitive_file(rel, warned, fail_on_sensitive)
                 zf.write(p, rel.as_posix())
                 names.append(rel.as_posix())
     return names
@@ -196,7 +204,7 @@ def verify_zip(zip_path: Path, exe_name: str, expected_names: list) -> None:
                     name = _validate_zip_member_name(info.filename)
                 except Exception as exc:
                     raise SystemExit(f"成品 zip 校验失败：{exc}") from exc
-                key = name.casefold()
+                key = unicodedata.normalize("NFC", name).casefold()
                 if key in seen:
                     raise SystemExit("成品 zip 校验失败：存在重复或规范化后冲突的条目")
                 seen.add(key)
@@ -241,6 +249,8 @@ def build_manifest(args, zip_path: Path, exe_name: str) -> dict:
         sp = urllib.parse.urlsplit(url_base)
         if sp.scheme.lower() not in ("http", "https") or not sp.netloc or sp.query or sp.fragment:
             raise SystemExit("非法的 --url-base：必须是 http(s)://host/path，且不能带 query/fragment")
+        if sp.scheme.lower() == "http":
+            print(f"[warn] --url-base 使用明文 http://（{url_base}）；客户端默认拒绝明文 HTTP 下载，请改用 https://")
         quoted = urllib.parse.quote(zip_name, safe="")
         zip_url = f"{url_base.rstrip('/')}/{quoted}"
     else:
@@ -311,6 +321,8 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--manifest-name", default=None, help="manifest 文件名（可来自配置，默认 latest.json）")
     ap.add_argument("--sign-key", default=None, help="Ed25519 私钥种子文件（可来自配置）")
     ap.add_argument("--exclude", action="append", default=[], help="额外排除的 glob 模式（可多次指定）")
+    ap.add_argument("--fail-on-sensitive", action="store_true",
+                    help="更新包内出现疑似配置/数据文件时直接失败（默认仅告警）")
     ap.add_argument("--republish", action="store_true", help="允许覆盖同版本旧 manifest（仅等于现有版本；不含降级）")
     ap.add_argument("--allow-downgrade", action="store_true", help="显式允许生成低于现有 manifest 的版本（危险，会回退最新清单）")
     ap.add_argument("--force", action="store_true", help="已弃用：等同 --republish，仅允许同版本重发，不再允许降级")
@@ -367,6 +379,17 @@ def main(argv: list | None = None) -> int:
                 args._published_at = norm
             else:
                 args.expires = norm
+    # --expires 必须晚于当前时间（至少 1 小时余量）且晚于 published_at，避免生成“出生即过期”的 manifest
+    if args.expires:
+        expires_dt = datetime.fromisoformat(args.expires.replace("Z", "+00:00"))
+        expires_ts = expires_dt.timestamp()
+        now_ts = time.time()
+        if expires_ts <= now_ts + 3600:
+            raise SystemExit(f"--expires ({args.expires}) 必须晚于当前时间至少 1 小时，否则客户端会直接拒绝该 manifest")
+        pub_ts = (datetime.fromisoformat(args._published_at.replace("Z", "+00:00")).timestamp()
+                  if args._published_at else now_ts)
+        if expires_ts <= pub_ts:
+            raise SystemExit(f"--expires ({args.expires}) 必须晚于 --published-at")
     args._min_version = _normalize_version(args.min_version, "--min-version") if args.min_version else None
     if args._min_version and parse_version(args._min_version) > parse_version(args._version):
         raise SystemExit(
@@ -374,7 +397,10 @@ def main(argv: list | None = None) -> int:
         )
     app_name = _validate_name(args.app, _APP_RE, "--app")
     platform = _validate_name(args.platform, _PLATFORM_RE, "--platform")
-    manifest_name = _validate_name(args.manifest_name, re.compile(r"^[^\\/:*?\"<>|]+\.json$"), "--manifest-name")
+    try:
+        manifest_name = validate_manifest_name(args.manifest_name, "--manifest-name")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     src: Path = args.src
     if not src.exists():
@@ -427,12 +453,13 @@ def main(argv: list | None = None) -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix=".release-tmp-", dir=str(out.parent if out.parent.exists() else ".")))
     try:
         tmp_zip = tmp_dir / zip_name
-        names = make_zip(src, tmp_zip, list(args.exclude or []))
+        names = make_zip(src, tmp_zip, list(args.exclude or []), fail_on_sensitive=args.fail_on_sensitive)
         verify_zip(tmp_zip, exe_name, names)
 
         manifest = build_manifest(args, tmp_zip, exe_name)
         sp = urllib.parse.urlsplit(args.url_base) if args.url_base else None
-        if sp and (sp.hostname or "").lower().endswith("gitee.com") and manifest["size"] > GITEE_MAX_FILE_BYTES:
+        gitee_host = (sp.hostname or "").lower() if sp else ""
+        if (gitee_host == "gitee.com" or gitee_host.endswith(".gitee.com")) and manifest["size"] > GITEE_MAX_FILE_BYTES:
             raise SystemExit(
                 f"更新包 {manifest['size'] / 1024 / 1024:.1f} MB 超过 Gitee 社区版单附件 100MB 限制；"
                 "请改用 OSS/GitHub 或从 Gitee 源移除"

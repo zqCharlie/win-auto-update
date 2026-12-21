@@ -47,12 +47,38 @@ def main(argv: list | None = None) -> int:
     pub = ed25519_publickey(seed)
     kid = public_key_id(pub)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(seed.hex() + "\n", encoding="utf-8")
+    backup = None
+    if out.exists():
+        import time as _time
+        backup = out.with_name(out.name + ".bak." + _time.strftime("%Y%m%d%H%M%S"))
+        try:
+            import shutil
+            shutil.copy2(out, backup)
+            os.chmod(backup, 0o600)
+        except OSError as exc:
+            raise SystemExit(f"覆盖前备份旧私钥失败: {exc}") from exc
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
     try:
-        os.chmod(out, 0o600)
-    except OSError:
-        pass
-    print(f"[ok] 私钥已写入: {out}（请妥善保管，不要提交到仓库）")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(seed.hex() + "\n")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, out)
+        try:
+            os.chmod(out, 0o600)
+        except OSError:
+            pass
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    print(f"[ok] 私钥已写入: {out}（权限仅本人可读写；请妥善保管，不要提交到仓库）")
+    if backup is not None:
+        print(f"[warn] 覆盖前旧私钥已备份到: {backup}（请离线妥善保管，旧公钥签名的客户端仍需对应私钥做兼容发布）")
     print(f"key_id: {kid}")
     print(f"public_key: {pub.hex()}")
     print("客户端配置：")

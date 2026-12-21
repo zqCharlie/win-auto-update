@@ -36,6 +36,7 @@ from app_updater import (  # noqa: E402
     ed25519_publickey,
     public_key_id,
     validate_exe_name,
+    validate_manifest_name,
 )
 from app_updater import __version__ as TEMPLATE_VERSION  # noqa: E402
 
@@ -76,10 +77,15 @@ def _copy_plan(include_tests: bool) -> list[str]:
     return list(_COPY_FILES) + (list(_COPY_EXTRA_FILES) if include_tests else [])
 
 
-def _merge_gitignore(existing: str) -> tuple[str, bool]:
+def _merge_gitignore(existing: str, extra_lines: list[str] | None = None) -> tuple[str, bool]:
     lines = existing.splitlines()
     stripped = {ln.strip() for ln in lines}
-    missing = [ln for ln in _GITIGNORE_LINES if ln not in stripped]
+    wanted = list(_GITIGNORE_LINES)
+    for extra in extra_lines or []:
+        extra = str(extra or "").strip()
+        if extra and extra not in wanted:
+            wanted.append(extra)
+    missing = [ln for ln in wanted if ln not in stripped]
     if not missing:
         return existing, False
     out = existing
@@ -174,7 +180,7 @@ def _build_config(app: str, exe: str, version: str, platform: str,
 
 
 def _render_client_config(app: str, exe: str, version: str, manifest_urls: list[str],
-                          trusted_keys: dict[str, str]) -> str:
+                          trusted_keys: dict[str, str], channel: str = "stable") -> str:
     urls = "\n".join(f'    "{u}",' for u in manifest_urls)
     keys = "\n".join(f'    "{k}": "{v}",' for k, v in trusted_keys.items())
     return f'''"""由 tools/init_project.py 生成：项目专属自动更新配置（可提交到仓库，不含私钥）。
@@ -188,6 +194,7 @@ def _render_client_config(app: str, exe: str, version: str, manifest_urls: list[
         exe_name=cfg.EXE_NAME,
         manifest_urls=cfg.MANIFEST_URLS,
         trusted_keys=cfg.TRUSTED_KEYS,
+        channel=cfg.STATE_CHANNEL,
     )
 """
 from __future__ import annotations
@@ -195,6 +202,8 @@ from __future__ import annotations
 APP_NAME = "{app}"
 EXE_NAME = "{exe}"
 APP_VERSION = "{version}"
+# 通道隔离：不同通道使用独立状态目录与抗回滚水位（beta 等前缀通道互不影响）
+STATE_CHANNEL = "{channel}"
 MANIFEST_URLS = [
 {urls}
 ]
@@ -226,6 +235,7 @@ def _render_guide(app: str, exe: str, version: str, github_repo: str | None,
         "    exe_name=cfg.EXE_NAME,",
         "    manifest_urls=cfg.MANIFEST_URLS,",
         "    trusted_keys=cfg.TRUSTED_KEYS,",
+        "    channel=cfg.STATE_CHANNEL,",
         "    log=print,",
         ")",
         "```",
@@ -282,8 +292,8 @@ def _paths_equal(a: bytes, b: Path) -> bool:
         return False
 
 
-def _render_scaffold(app: str, config_name: str) -> dict[str, str]:
-    """--with-ci 生成的可运行工程骨架（CI / pyproject / SECURITY / README）。"""
+def _render_scaffold(app: str, config_name: str, version: str = "0.1.0") -> dict[str, str]:
+    """--with-ci 生成的可运行工程骨架（CI / 发布 workflow / pyproject / SECURITY / README）。"""
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", app).lower() or "app"
     ci = """name: CI
 
@@ -291,26 +301,36 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - name: Install tools
         run: python -m pip install --upgrade pip ruff
       - name: Ruff
         run: ruff check .
       - name: Tests
-        run: |
-          if [ -d tests ]; then python -m unittest discover -s tests; fi
-          if [ -f tools/self_test.py ]; then python tools/self_test.py; fi
+        run: python -c "import pathlib,subprocess,sys; d=pathlib.Path('tests'); subprocess.run([sys.executable,'-m','unittest','discover','-s','tests'],check=True) if d.is_dir() else None"
+      - name: Self test
+        run: python -c "import pathlib,subprocess,sys; p=pathlib.Path('tools/self_test.py'); subprocess.run([sys.executable,str(p)],check=True) if p.is_file() else None"
 """
     pyproject = f"""[project]
 name = "{safe_name}"
-version = "0.1.0"
+version = "{version}"
 requires-python = ">=3.10"
 
 [tool.ruff]
@@ -322,9 +342,9 @@ target-version = "py310"
 `{app}` 使用 `win-auto-update` 生成的 Ed25519 签名在线更新链路。
 
 - 客户端只信任 `autoupdate_config.py` 中 `TRUSTED_KEYS` 登记的公钥；
-- 私钥不要提交到仓库，发布时通过 `paths.sign_key` 或 `AUTOUPDATE_SIGN_KEY` 提供；
+- 私钥不要提交到仓库，发布时通过 `paths.sign_key` 或 `AUTOUPDATE_SIGN_KEY` 提供；CI 中放 GitHub Secret `UPDATE_SIGN_KEY`；
 - 密钥轮换：先在新版本内置新旧两把公钥 -> 切换签名私钥 -> 下个版本移除旧公钥；
-- 发布配置见 `{config_name}`，更新协议与回滚保护见 `docs/`（若已复制）。
+- 发布配置见 `{config_name}`；更新协议、抗回滚与回滚失败暂停说明见项目 `AUTOUPDATE.md`。
 """
     readme = f"""# {app}
 
@@ -334,12 +354,16 @@ target-version = "py310"
 - 发布：`python tools/bump_version.py <version> --config {config_name}`，再运行 `tools/publish_release.py`
 - 接入说明：`AUTOUPDATE.md`
 """
-    return {
+    out = {
         ".github/workflows/ci.yml": ci,
         "pyproject.toml": pyproject,
         "SECURITY.md": security,
         "README.md": readme,
     }
+    wf = _ROOT / "examples" / "workflows" / "publish-release.yml"
+    if wf.is_file():
+        out[".github/workflows/publish-release.yml"] = wf.read_text("utf-8")
+    return out
 
 
 def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
@@ -361,13 +385,14 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
     include_ci = bool(options.get("include_ci", False))
     app = str(meta.get("app") or "")
     config_name = str(meta.get("config_name") or "autoupdate.json")
-    if include_ci and not app:
-        try:
-            cfg = json.loads((target / config_name).read_text("utf-8"))
-            app = str((cfg.get("app") or {}).get("name") or "")
-        except Exception:
-            app = "App"
-    scaffold = _render_scaffold(app, config_name) if include_ci else {}
+    app_version = "0.1.0"
+    try:
+        cfg = json.loads((target / config_name).read_text("utf-8"))
+        app = app or str((cfg.get("app") or {}).get("name") or "")
+        app_version = str((cfg.get("app") or {}).get("version") or app_version)
+    except Exception:
+        app = app or "App"
+    scaffold = _render_scaffold(app, config_name, app_version) if include_ci else {}
 
     def source_bytes(rel: str) -> bytes:
         if rel in scaffold:
@@ -459,9 +484,9 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--github-repo", default=None, help="GitHub 仓库 owner/repo")
     ap.add_argument("--gitee-repo", default=None, help="Gitee 仓库 owner/repo")
     ap.add_argument("--branch", default="main", help="更新源仓库默认分支（默认 main）")
-    ap.add_argument("--manifest-name", default="latest.json", help="manifest 文件名（默认 latest.json）")
+    ap.add_argument("--manifest-name", default=None, help="manifest 文件名（默认 latest.json；带 --config-prefix 时默认 latest-<prefix>.json）")
     ap.add_argument("--dist", default=None, help="PyInstaller 产物路径（默认 dist/<app>）")
-    ap.add_argument("--out", default="release", help="发布产物输出目录（默认 release）")
+    ap.add_argument("--out", default=None, help="发布产物输出目录（默认 release；带 --config-prefix 时默认 release-<prefix>）")
     ap.add_argument("--sign-key", default=None, help="可选：已有 Ed25519 私钥文件，用于自动填充客户端公钥")
     ap.add_argument("--target", default=None, help="目标工程目录；省略则初始化当前克隆仓库")
     ap.add_argument("--force", action="store_true",
@@ -495,7 +520,6 @@ def main(argv: list | None = None) -> int:
     if not VERSION_RE.match(version):
         raise SystemExit(f"非法的 --version: {args.version!r}")
     platform = _validate(args.platform, _PLATFORM_RE, "--platform")
-    manifest_name = _validate(args.manifest_name, _MANIFEST_NAME_RE, "--manifest-name")
     branch = _validate(args.branch, _BRANCH_RE, "--branch")
     github_repo = _validate(args.github_repo, _REPO_RE, "--github-repo") if args.github_repo else None
     gitee_repo = _validate(args.gitee_repo, _REPO_RE, "--gitee-repo") if args.gitee_repo else None
@@ -514,6 +538,15 @@ def main(argv: list | None = None) -> int:
         client_name = "autoupdate_config.py"
         guide_name = "AUTOUPDATE.md"
 
+    # 通道隔离：带 --config-prefix 时默认使用独立 manifest 文件名与独立 out 目录，避免覆盖已初始化的主配置/产物
+    raw_manifest = args.manifest_name if args.manifest_name is not None else (f"latest-{prefix}.json" if prefix else "latest.json")
+    try:
+        manifest_name = validate_manifest_name(raw_manifest, "--manifest-name")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    out_dir = args.out if args.out is not None else (f"release-{prefix}" if prefix else "release")
+    channel = prefix or "stable"
+
     key_path = Path(args.sign_key).expanduser().resolve() if args.sign_key else None
     trusted_keys, sign_key_text = _read_trusted_key(key_path)
     if key_path is not None:
@@ -530,16 +563,16 @@ def main(argv: list | None = None) -> int:
 
     dist = args.dist or f"dist/{app}"
     config = _build_config(app, exe, version, platform, github_repo, gitee_repo,
-                           branch, manifest_name, dist, args.out, sign_key_text, client_name)
+                           branch, manifest_name, dist, out_dir, sign_key_text, client_name)
     manifest_urls = [s["manifest_url"] for s in config["sources"]]
     generated = {
         config_name: (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        client_name: _render_client_config(app, exe, version, manifest_urls, trusted_keys).encode("utf-8"),
+        client_name: _render_client_config(app, exe, version, manifest_urls, trusted_keys, channel=channel).encode("utf-8"),
         guide_name: _render_guide(app, exe, version, github_repo, gitee_repo, branch, manifest_name,
                                  config_name, client_name).encode("utf-8"),
     }
     if args.with_ci:
-        for rel, text in _render_scaffold(app, config_name).items():
+        for rel, text in _render_scaffold(app, config_name, version).items():
             generated[rel] = text.encode("utf-8")
 
     copies: list[tuple[Path, Path]] = []
@@ -565,12 +598,19 @@ def main(argv: list | None = None) -> int:
 
     gitignore_path = target / ".gitignore"
     existing_gi = gitignore_path.read_text("utf-8") if gitignore_path.is_file() else ""
-    new_gi, gi_changed = _merge_gitignore(existing_gi)
+    out_gi = str(out_dir).replace("\\", "/").strip()
+    if out_gi and not out_gi.startswith("/") and not out_gi.endswith("/") and not out_gi.startswith("~"):
+        out_gi = out_gi.rstrip("/") + "/"
+    extra_gi = ["dist/", "*.spec"]
+    if out_gi and ":" not in out_gi:
+        extra_gi.append(out_gi)
+    new_gi, gi_changed = _merge_gitignore(existing_gi, extra_gi)
     meta_path = target / ".autoupdate-template.json"
     meta_files = {rel: _sha256_bytes((_ROOT / rel).read_bytes()) for rel in _copy_plan(not args.no_tests)}
     if args.with_ci:
+        scaffold_rels = set(_render_scaffold(app, config_name, version))
         meta_files.update({rel: _sha256_bytes(data) for rel, data in generated.items()
-                           if rel in _render_scaffold(app, config_name)})
+                           if rel in scaffold_rels})
     meta = {
         "schema_version": 1,
         "template_version": TEMPLATE_VERSION,
