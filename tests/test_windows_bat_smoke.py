@@ -52,7 +52,9 @@ class WindowsBatIntegrationTests(unittest.TestCase):
         self.assertIn("backup=", result)
         self.assertIn("log=", result)
         self.assertEqual((self.app / "MyApp.exe").read_bytes(), b"new exe v2")
-        self.assertFalse((self.app / "old_only.txt").exists())
+        # 覆盖不使用 /PURGE：不在更新包内的组织/用户文件必须保留
+        self.assertTrue((self.app / "old_only.txt").exists())
+        self.assertEqual((self.app / "old_only.txt").read_text("utf-8"), "old")
         self.assertEqual((self.work / "backup" / "MyApp.exe").read_bytes(), b"old exe")
         self.assertTrue((self.work / "apply.log").exists())
 

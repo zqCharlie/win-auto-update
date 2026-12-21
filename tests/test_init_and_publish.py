@@ -856,6 +856,8 @@ class InitProjectReuseTests(unittest.TestCase):
         self.assertIn('STATE_CHANNEL = "stable"', gi_config)
         self.assertIn('STATE_CHANNEL = "beta"', beta_client)
         self.assertIn("channel=cfg.STATE_CHANNEL", beta_client)
+        self.assertIn("BACKUP_KEEP_COUNT = 3", gi_config)
+        self.assertIn("backup_keep_count=cfg.BACKUP_KEEP_COUNT", gi_config)
         gi = (self.target / ".gitignore").read_text("utf-8")
         for line in ("dist/", "*.spec", "release-beta/"):
             self.assertIn(line, gi)

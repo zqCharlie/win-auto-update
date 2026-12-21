@@ -465,12 +465,15 @@ class LockAndCleanupTests(UpdaterTestBase):
         self.write_manifest(self.build_release()[0])
         u = self.make_updater()
         u.work_dir.mkdir(parents=True, exist_ok=True)
-        u.backup_dir.mkdir(parents=True, exist_ok=True)
-        (u.backup_dir / "old.exe").write_bytes(b"old")
-        u.result_file.write_text("status=ok\nfrom=1.0.0\nto=1.2.0\n", "utf-8")
+        backup = u.backup_dir / "1.0.0-old"
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / "old.exe").write_bytes(b"old")
+        u.result_file.write_text(
+            f'status=ok\nfrom=1.0.0\nto=1.2.0\nbackup="{backup}"\n', "utf-8")
         res = u.consume_update_result()
         self.assertTrue(res and res["ok"])
-        self.assertFalse(u.backup_dir.exists())
+        self.assertTrue(backup.exists())
+        self.assertTrue((backup / "old.exe").exists())
         self.assertFalse(u.result_file.exists())
 
         u.backup_dir.mkdir(parents=True, exist_ok=True)
@@ -482,6 +485,79 @@ class LockAndCleanupTests(UpdaterTestBase):
         self.assertTrue((u.backup_dir / "old.exe").exists())
         self.assertFalse(u.result_file.exists())
         self.assertIsNone(u.consume_update_result())
+
+    def test_consume_ok_keeps_recent_backups_and_prunes_older(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater(backup_keep_count=2)
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.backup_dir.mkdir(parents=True, exist_ok=True)
+        backups = []
+        base = time.time() - 1000
+        for i in range(5):
+            b = u.backup_dir / f"1.0.0-{i}-stamp"
+            b.mkdir()
+            (b / "old.exe").write_bytes(b"old")
+            os.utime(b, (base + i, base + i))
+            backups.append(b)
+        newest = backups[-1]
+        u.result_file.write_text(
+            f'status=ok\nfrom=1.0.0\nto=1.2.0\nbackup="{newest}"\n', "utf-8")
+        res = u.consume_update_result()
+        self.assertTrue(res["ok"])
+        self.assertTrue(newest.exists())
+        self.assertTrue(backups[3].exists())
+        for old in backups[:3]:
+            self.assertFalse(old.exists())
+
+    def test_failed_result_does_not_prune_backups(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater(backup_keep_count=1)
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.backup_dir.mkdir(parents=True, exist_ok=True)
+        old = u.backup_dir / "1.0.0-old"
+        new = u.backup_dir / "1.1.0-new"
+        for b in (old, new):
+            b.mkdir()
+            (b / "MyApp.exe").write_bytes(b"exe")
+        u.result_file.write_text(
+            f'status=rollback_failed\nfrom=1.0.0\nto=1.2.0\nbackup="{old}"\n', "utf-8")
+        res = u.consume_update_result()
+        self.assertFalse(res["ok"])
+        self.assertTrue(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_cleanup_prunes_old_backups_but_protects_result_and_halt_backup(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater(backup_keep_count=1)
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.backup_dir.mkdir(parents=True, exist_ok=True)
+        b0 = u.backup_dir / "1.0.0-0"
+        b1 = u.backup_dir / "1.0.0-1"
+        b2 = u.backup_dir / "1.0.0-2"
+        base = time.time() - 1000
+        for i, b in enumerate((b0, b1, b2)):
+            b.mkdir()
+            (b / "old.exe").write_bytes(b"old")
+            os.utime(b, (base + i, base + i))
+        # 未消费结果引用的旧备份受保护；同时保留最新 1 份
+        u.result_file.write_text(f'status=rolled_back\nbackup="{b0}"\n', "utf-8")
+        u.cleanup()
+        self.assertTrue(b0.exists())
+        self.assertTrue(b2.exists())
+        self.assertFalse(b1.exists())
+        # install_halt 引用的更旧备份同样受保护
+        u.result_file.unlink()
+        u.state_file.write_text(json.dumps({"install_halt": {
+            "status": "rollback_failed", "result": {"backup": str(b0)}}}), "utf-8")
+        u.cleanup()
+        self.assertTrue(b0.exists())
+        self.assertTrue(b2.exists())
+
+    def test_backup_keep_count_validation(self):
+        self.assertEqual(self.make_updater().backup_keep_count, 3)
+        for bad in (0, 51, -1, True, "abc", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.make_updater(backup_keep_count=bad)
 
     def test_bat_template_transactional(self):
         text = au.render_apply_bat(
@@ -497,7 +573,10 @@ class LockAndCleanupTests(UpdaterTestBase):
         )
         self.assertIn("\r\n", text)
         self.assertIn(r'robocopy "%APPDIR%" "%BACKUP%"', text)
-        self.assertIn(r'robocopy "%STAGING%" "%APPDIR%" /E /PURGE /IS', text)
+        # 成功覆盖不得使用 /PURGE：保留安装目录里不属于更新包的文件；仅回滚时用 /PURGE 恢复备份精确状态
+        self.assertIn(r'robocopy "%STAGING%" "%APPDIR%" /E /IS', text)
+        self.assertNotIn(r'robocopy "%STAGING%" "%APPDIR%" /E /PURGE', text)
+        self.assertIn(r'robocopy "%BACKUP%" "%APPDIR%" /E /PURGE', text)
         self.assertIn(":backup_failed", text)
         self.assertIn(":rollback", text)
         self.assertIn('set "STATUS=rolled_back"', text)
@@ -616,7 +695,7 @@ class InstallAndLockTests(UpdaterTestBase):
             with self.assertRaises(UpdateError) as cm:
                 u.install(outside)
         self.assertIn("staging", str(cm.exception))
-        # work_dir 根、backup、download 不得作为 staging（否则会被 robocopy /PURGE 进安装目录）
+        # work_dir 根、backup、download 不得作为 staging（否则会被 robocopy 进安装目录）
         for bad in (u.work_dir, u.work_dir / "backup", u.work_dir / "download"):
             bad.mkdir(parents=True, exist_ok=True)
             (bad / "MyApp.exe").write_bytes(b"bad")
@@ -1090,7 +1169,7 @@ class SixReviewHardeningTests(UpdaterTestBase):
         res = u.consume_update_result()
         self.assertTrue(res["ok"])
         self.assertEqual(res["backup"], str(backup_one))
-        self.assertFalse(backup_one.exists())
+        self.assertTrue(backup_one.exists())
         self.assertTrue(other_backup.exists())
         state = json.loads(u.state_file.read_text("utf-8"))
         self.assertEqual(state["installed_version"], "2.0.0")
