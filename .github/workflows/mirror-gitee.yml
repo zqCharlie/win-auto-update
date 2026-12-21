@@ -29,8 +29,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GITEE_SSH_KEY}" ] || [ -z "${GITEE_REPO}" ]; then
-            echo "::warning::未配置 GITEE_SSH_KEY / GITEE_REPO，跳过 Gitee 镜像"
-            exit 0
+            echo "::error::未配置 GITEE_SSH_KEY / GITEE_REPO，无法执行 Gitee 镜像（GitHub 是唯一事实源，Gitee 必须保持镜像一致）"
+            exit 1
           fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -48,8 +48,35 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git remote add gitee "${GITEE_REPO}"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            # tag 触发只推送该 tag，绝不把 Gitee main 指到旧 tag 提交
-            git push gitee "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" --force
+            # tag 触发只推送该 tag，绝不把 Gitee main 指到旧 tag 提交；
+            # 已存在 tag 先比较指向，不同则失败告警，不静默 --force 改写
+            tag="${GITHUB_REF_NAME}"
+            local_obj="$(git rev-parse "refs/tags/${tag}")"
+            local_commit="$(git rev-parse "HEAD^{commit}")"
+            remote_refs="$(git ls-remote gitee "refs/tags/${tag}" "refs/tags/${tag}^{}")"
+            if [ -z "${remote_refs}" ]; then
+              git push gitee "refs/tags/${tag}:refs/tags/${tag}"
+            else
+              remote_obj="$(printf '%s\n' "${remote_refs}" | awk -v r="refs/tags/${tag}" '$2==r {print $1}')"
+              remote_commit="$(printf '%s\n' "${remote_refs}" | awk -v r="refs/tags/${tag}^{}" '$2==r {print $1}')"
+              if [ "${remote_obj}" != "${local_obj}" ] && [ "${remote_commit}" != "${local_commit}" ]; then
+                echo "::error::Gitee tag ${tag} 已存在且指向不同提交（远端 ${remote_obj:-${remote_commit}}，本地 ${local_obj}/${local_commit}），拒绝强制覆盖"
+                exit 1
+              fi
+              echo "Gitee tag ${tag} 已存在且指向一致，跳过推送"
+            fi
+            checked_ref="refs/tags/${tag}"
+            expected_commit="${local_commit}"
           else
-            git push gitee "HEAD:refs/heads/${GITEE_BRANCH}" --force
+            # 分支只能快进推送，不使用 --force，避免覆盖 Gitee 上意外提交
+            git push gitee "HEAD:refs/heads/${GITEE_BRANCH}"
+            checked_ref="refs/heads/${GITEE_BRANCH}"
+            expected_commit="$(git rev-parse HEAD)"
           fi
+          # 推送后回读 Gitee 引用校验 HEAD 一致，不一致直接失败
+          actual="$(git ls-remote gitee "${checked_ref}" | awk '{print $1}')"
+          if [ "${actual}" != "${expected_commit}" ]; then
+            echo "::error::Gitee ${checked_ref} 推送后校验失败：远端=${actual:-<空>} 本地=${expected_commit}"
+            exit 1
+          fi
+          echo "Gitee ${checked_ref} 校验一致: ${actual}"
