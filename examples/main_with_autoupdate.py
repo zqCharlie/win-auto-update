@@ -43,6 +43,7 @@ if _cfg is not None:
     APP_VERSION = _cfg.APP_VERSION
     MANIFEST_URLS = list(_cfg.MANIFEST_URLS)
     TRUSTED_KEYS = dict(_cfg.TRUSTED_KEYS)
+    STATE_CHANNEL = getattr(_cfg, "STATE_CHANNEL", "stable")
 else:
     APP_NAME = "YourApp"
     EXE_NAME = "YourApp.exe"
@@ -53,6 +54,9 @@ else:
         "https://github.com/<owner>/<repo>/releases/latest/download/latest.json",
     ]
     TRUSTED_KEYS = {"<key_id>": "<64位十六进制Ed25519公钥>"}
+    STATE_CHANNEL = "stable"
+
+CHECK_INTERVAL_MS = 6 * 3600 * 1000  # 每 6 小时自动复查一次（避免跨天长期只检查一次）
 
 
 def _configured() -> bool:
@@ -68,9 +72,11 @@ class UpdateApp:
         self.updater = None
 
         root.title(f"{APP_NAME} {APP_VERSION}")
-        root.geometry("360x140")
+        root.geometry("420x180")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-        tk.Label(root, text=f"{APP_NAME}  v{APP_VERSION}", font=("", 14)).pack(pady=30)
+        tk.Label(root, text=f"{APP_NAME}  v{APP_VERSION}", font=("", 14)).pack(pady=(22, 4))
+        self.status_var = tk.StringVar(value="正在检查更新…")
+        tk.Label(root, textvariable=self.status_var).pack(pady=6)
 
         if getattr(sys, "frozen", False):  # 仅打包后的 exe 启用更新替换
             if not _configured():
@@ -96,17 +102,50 @@ class UpdateApp:
             exe_name=EXE_NAME,
             manifest_urls=MANIFEST_URLS,
             trusted_keys=TRUSTED_KEYS,
+            channel=STATE_CHANNEL,
             log=lambda msg: print(msg, flush=True),
         )
         # 上一次替换的结果（成功清理备份 / 失败提示用户），在首次启动或升级后第一次运行时可见
         result = self.updater.consume_update_result()
         if result and not result.get("ok"):
-            messagebox.showwarning(
-                "上次更新失败",
-                f"更新未完成（{result.get('status')}），已尽量回滚到旧版本。\n"
-                f"详情见 {self.updater.log_file}",
-            )
+            status = result.get("status", "unknown")
+            log_hint = result.get("log") or self.updater.log_file
+            if status == "rollback_failed":
+                messagebox.showerror(
+                    "更新回滚失败（已暂停自动更新）",
+                    "更新失败且回滚到旧版本也失败，安装目录状态未知。\n"
+                    "已持久化暂停后续自动更新（install_halt），不会自动启动 exe。\n"
+                    "请人工检查恢复安装目录后调用 AutoUpdater(...).clear_install_halt() 再重试。\n"
+                    f"详情见 {log_hint}",
+                )
+            elif status == "rolled_back":
+                messagebox.showwarning(
+                    "上次更新失败，已回滚",
+                    "更新未完成，已回滚到旧版本。\n"
+                    f"备份目录：{result.get('backup', self.updater.backup_dir)}\n详情见 {log_hint}",
+                )
+            elif status == "wait_timeout":
+                messagebox.showinfo(
+                    "已取消上次更新",
+                    "旧进程在规定时间内未退出，替换脚本已安全中止，未改动安装目录。\n"
+                    f"详情见 {log_hint}",
+                )
+            else:
+                messagebox.showwarning(
+                    "上次更新失败",
+                    f"更新未完成（{status}），已尽量回滚到旧版本。\n详情见 {log_hint}",
+                )
         self.updater.cleanup()
+        self._start_check()
+        self.root.after(CHECK_INTERVAL_MS, self._periodic_check)
+
+    def _periodic_check(self) -> None:
+        if self.updater is not None and not self.updating:
+            self._start_check()
+        self.root.after(CHECK_INTERVAL_MS, self._periodic_check)
+
+    def _start_check(self) -> None:
+        self.status_var.set("正在检查更新…")
         threading.Thread(target=self._check_worker, daemon=True).start()
 
     def poll_events(self) -> None:
@@ -118,12 +157,15 @@ class UpdateApp:
                 elif kind == "message":
                     title, text, level = payload
                     self.updating = False  # 失败/取消后恢复窗口关闭能力
+                    self.status_var.set(title)
                     if level == "error":
                         messagebox.showerror(title, text)
                     elif level == "info":
                         messagebox.showinfo(title, text)
                     else:
                         messagebox.showwarning(title, text)
+                elif kind == "status":
+                    self.status_var.set(str(payload))
                 elif kind == "done":
                     # 替换脚本已启动：主线程退出 mainloop 后立刻 os._exit(0)
                     self.updating = True
@@ -157,7 +199,22 @@ class UpdateApp:
             print(f"[update] 检查更新异常: {exc}", flush=True)
             return
         if manifest:
+            self.events.put(("status", f"发现新版本 {manifest.get('version')}"))
             self.events.put(("manifest", manifest))
+            return
+        # check() 仅返回 dict|None，用结构化状态区分“已是最新 / 全部源失败 / 抗回滚拒绝 / 退避/节流”
+        st = self.updater.get_last_check_status()
+        status = st.get("status", "unknown")
+        labels = {
+            "up_to_date": "已是最新版本",
+            "failed": "检查更新失败（所有更新源不可用，稍后自动重试）",
+            "rollback_blocked": "已拒绝疑似回滚的更新（安全策略）",
+            "backoff": "上次检查失败，处于退避等待中",
+            "throttled": "距上次检查时间较短，已跳过",
+            "install_not_effective": "上次安装未生效，已暂停自动更新，请重新安装应用",
+            "not_checked": "尚未检查",
+        }
+        self.events.put(("status", labels.get(status, f"未发现更新（{status}）")))
 
     def _download_worker(self) -> None:
         assert self.updater is not None
