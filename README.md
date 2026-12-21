@@ -10,8 +10,8 @@ Windows exe 自动在线更新（无服务器 · Python 3.10+ / PyInstaller）�
 
 - **manifest 默认必须带 Ed25519 签名**：客户端需配置 `trusted_keys = {"<key_id>": "<公钥>"}`，未签名 / 被篡改 / 未知 `key_id` 的 manifest 会被拒绝。`allow_unsigned=True` 仅限本地测试。
 - **远程更新源默认只允许 https**；`http` 需显式 `allow_insecure_http=True`，`file://`、UNC、本地盘符需显式 `allow_local_sources=True`。
-- **安装目录必须在用户可写位置**（推荐 `%LOCALAPPDATA%\Programs\<App>`），不要装进 `Program Files`；**用户数据不要放安装目录**（替换会镜像式删除旧文件，数据请放 `%APPDATA%` / `%LOCALAPPDATA%` 下自己的子目录）。
-- 替换过程先备份、失败自动回滚；结果写入 `update_result.txt`（含 `status=rollback_failed` / `wait_timeout` 等），请在新版本启动时调用 `consume_update_result()` 读取并提示用户。`rollback_failed` 被消费后会持久化 `install_halt` 到 `state.json`，后续 `install()` 仍拒绝新更新，人工恢复安装目录后必须显式调用 `clear_install_halt()` 才解除；`rolled_back` 会按备份恢复并重启旧版。
+- **安装目录必须在用户可写位置**（推荐 `%LOCALAPPDATA%\Programs\<App>`），不要装进 `Program Files`。更新覆盖只覆盖更新包内同名文件，**不会删除安装目录里不在更新包内的文件**；但用户数据仍建议放 `%APPDATA%` / `%LOCALAPPDATA%` 下自己的子目录，避免与更新包同路径而被覆盖。
+- 替换过程先备份、失败自动回滚；**更新成功默认保留最近 3 份整目录备份**（`backup_keep_count=1..50`），仅自动清理更旧备份，`install_halt` 与未消费结果引用的备份始终保留。结果写入 `update_result.txt`（含 `status=rollback_failed` / `wait_timeout` 等），请在新版本启动时调用 `consume_update_result()` 读取并提示用户。`rollback_failed` 被消费后会持久化 `install_halt` 到 `state.json`，后续 `install()` 仍拒绝新更新，人工恢复安装目录后必须显式调用 `clear_install_halt()` 才解除；`rolled_back` 会按备份恢复并重启旧版。
 - 面向外部用户分发前，请为 exe 做 Authenticode 代码签名，并通过 `AutoUpdater(..., exe_verifier=...)` 校验签名者；杀毒软件可能拦截自动替换自身 exe。
 - **抗回滚/冻结保护**：manifest 可选 `expires`（UTC ISO8601，过期即拒绝）与 `published_at`（UTC）；客户端以**已成功安装并消费**的 `installed_version` / `installed_published_at` 作为硬拒绝基线（`highest_seen_*` 仅作日志提示，不阻断正常更新），按 `channel` 隔离工作目录与 `state.json`；人工应急可构造 `AutoUpdater(..., allow_rollback=True)`（不降低水位）或在确认后调用 `reset_rollback_state()`。`expires` 只缓解冻结攻击，无法替代短周期检查与密钥保护。
 - 预发布版本按 SemVer 2.0 比较：`1.2.0-beta.1 < 1.2.0-beta.2 < 1.2.0`；`app_name` / `channel` / manifest 文件名统一拒绝 Windows 保留名（`CON`、`NUL` 等）、尾随点/连字符、路径分隔符与空格；`app_name` 仅允许字母数字与 `._-`（1–64 位），manifest 文件名仅允许 `[A-Za-z0-9._-]+.json`；`channel` 入口统一小写归一（`Stable` 与 `stable` 等价）。
@@ -44,7 +44,7 @@ python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1
 # 需要同时生成 CI / publish-release workflow / pyproject.toml / SECURITY.md / README.md 骨架时加 --with-ci
 ```
 
-生成：`autoupdate.json`（发布配置：应用名/exe/路径/更新源，含 `template_version`）、`autoupdate_config.py`（客户端常量，已含 `MANIFEST_URLS`、`STATE_CHANNEL="stable"` 与自动推导的 `TRUSTED_KEYS`）、`AUTOUPDATE.md`（本项目接入说明）、`.autoupdate-template.json`（模板版本与文件哈希，用于后续升级）；同时复制 `updater/app_updater.py`、`tools/*`、`examples/` 与回归测试到目标工程，并在 `.gitignore` 追加 `keys/`、`*.key`、`release/`、`dist/`、`*.spec`、`__pycache__/`。若 `--sign-key` 在目标目录外，配置只写约定相对路径 `keys/update_private.key`，发布时用 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。`--with-ci` 会额外生成 `.github/workflows/publish-release.yml`，并从 `UPDATE_SIGN_KEY` secret 恢复签名私钥（支持 64 位 hex 或 base64 32 字节，结束自动清理临时文件）。
+生成：`autoupdate.json`（发布配置：应用名/exe/路径/更新源，含 `template_version`）、`autoupdate_config.py`（客户端常量，已含 `MANIFEST_URLS`、`STATE_CHANNEL="stable"`、`BACKUP_KEEP_COUNT=3` 与自动推导的 `TRUSTED_KEYS`）、`AUTOUPDATE.md`（本项目接入说明）、`.autoupdate-template.json`（模板版本与文件哈希，用于后续升级）；同时复制 `updater/app_updater.py`、`tools/*`、`examples/` 与回归测试到目标工程，并在 `.gitignore` 追加 `keys/`、`*.key`、`release/`、`dist/`、`*.spec`、`__pycache__/`。若 `--sign-key` 在目标目录外，配置只写约定相对路径 `keys/update_private.key`，发布时用 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。`--with-ci` 会额外生成 `.github/workflows/publish-release.yml`，并从 `UPDATE_SIGN_KEY` secret 恢复签名私钥（支持 64 位 hex 或 base64 32 字节，结束自动清理临时文件）。
 
 3. 客户端接入（完整线程安全 Tkinter 示例见 `examples/main_with_autoupdate.py`）：
 
@@ -59,9 +59,10 @@ updater = AutoUpdater(
     manifest_urls=cfg.MANIFEST_URLS,
     trusted_keys=cfg.TRUSTED_KEYS,
     channel=cfg.STATE_CHANNEL,               # stable / beta 等通道隔离状态与工作目录
+    backup_keep_count=3,                     # 成功后保留最近 3 份备份（1..50），只清理更旧备份
     log=print,
 )
-result = updater.consume_update_result()   # 上次替换结果：失败时提示用户；成功后自动清理对应 backup
+result = updater.consume_update_result()   # 上次替换结果：失败时提示用户；成功后保留最近备份并清理更旧备份
 # 返回 status=rollback_failed 时：提示用户从备份/日志恢复，确认后调用 updater.clear_install_halt()
 # 文档/UI 需要区分 check() 无更新原因时，可读 updater.get_last_check_status()
 updater.cleanup()

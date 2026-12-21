@@ -2,6 +2,21 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.5] - 2026-12-21
+
+修复复查报告 Q1（P0）：自动更新 `robocopy /PURGE` 会删除安装目录里的非程序文件，且更新成功后备份一起清除。
+
+### 修复
+- **安装目录包外文件保留**：`updater/app_updater.py` 的覆盖命令从 `robocopy "%STAGING%" "%APPDIR%" /E /PURGE /IS` 改为 `/E /IS`（不使用 `/PURGE`），只覆盖更新包内同名文件，保留安装目录里不在更新包中的文件；仅失败回滚继续使用 `/PURGE` 从备份恢复替换前精确状态并清理半成品新增文件。
+- **成功更新不再删除本轮备份**：新增 `AutoUpdater(..., backup_keep_count=3)`（1..50 校验）；`consume_update_result(status=ok)` 与 `cleanup()` 仅清理超出保留份数的更旧备份，保留最近 N 份整目录备份供恢复；`install_halt` 与未消费 `update_result.txt` 引用的备份受保护，失败结果不会触发备份清理。
+- **脚手架与示例**：`init_project.py` 生成的 `autoupdate_config.py` 增加 `BACKUP_KEEP_COUNT = 3`，接入说明与 `examples/main_with_autoupdate.py` 透传 `backup_keep_count`。
+- **文档同步**：README/SKILL/SECURITY/docs 复用指南/技术方案更新覆盖语义、备份保留策略、风险与限制及 v1.4.5 验收清单；明确不再自动清理旧版本废弃程序文件、备份会占用磁盘。
+
+### 测试与发布
+- 新增回归测试：覆盖模板断言更新命令不含 `/PURGE`（回滚保留）；成功结果保留本轮备份、按 `backup_keep_count` 轮转旧备份；`rollback_failed`/`install_halt`/未消费结果保护备份；`backup_keep_count` 非法值校验；Windows 冒烟断言 `old_only.txt` 更新后仍存在；脚手架 `BACKUP_KEEP_COUNT` 断言。
+- 全量测试 168 项（165 通过、3 项 Windows-only 跳过），`ruff check .` 通过，`tools/self_test.py` 通过；`init_project --with-ci` 生成工程独立运行测试通过。
+- 按长期约定更新版本到 1.4.5，本地 commit/tag、同步 GitHub/Gitee `main`、双端创建 `v1.4.5` tag 与 Release，并提供完整源码 zip。
+
 ## [1.4.4] - 2026-12-21
 
 按《win-auto-update v1.4.3 七次复查报告》完成 P1/P2 整改，同步文档并打包发布 GitHub/Gitee。

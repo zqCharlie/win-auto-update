@@ -6,18 +6,18 @@
 
 | 版本 | 支持状态 |
 |---|---|
-| 1.4.4 | 支持（当前版本；七次复查整改：GitHub 版本检查按 manifest/通道过滤与分页、发布预检复用共享校验、notes 空值保留、--with-ci 多通道参数化、install 与 apply 锁 O_EXCL 互斥、zip/manifest 名称收紧、Gitee sha 冲突重试、附件恢复重试、镜像校验） |
-| 1.4.3 | 建议升级到 1.4.4（缺少 GitHub 通道过滤/版本分页、apply 锁安装互斥、发布预检 URL/时间校验与多通道脚手架） |
-| 1.4.2 | 建议升级到 1.4.4（保留原防护，但缺少 rollback_failed 持久化 halt、仅按已安装基线抗回滚、apply 锁互斥、CI Secret 恢复私钥与发布前全源预检） |
-| ≤ 1.4.1 | 建议升级到 1.4.4（缺少 1.4.3/1.4.4 的客户端与发布守卫，详见 CHANGELOG） |
+| 1.4.5 | 支持（当前版本；移除更新覆盖 `/PURGE`，保留安装目录包外文件；成功更新保留最近 `backup_keep_count` 份备份并只清理更旧备份） |
+| 1.4.4 | 建议升级到 1.4.5（更新覆盖会镜像删除安装目录包外文件，成功即删本轮备份） |
+| 1.4.3 | 建议升级到 1.4.5（缺少备份保留、GitHub 通道过滤/版本分页、apply 锁安装互斥、发布预检与多通道脚手架） |
+| ≤ 1.4.2 | 建议升级到 1.4.5（缺少 1.4.3/1.4.4/1.4.5 的客户端与发布守卫，详见 CHANGELOG） |
 
-## 安全模型（1.2.1 起；1.4.4 延续并加固）
+## 安全模型（1.2.1 起；1.4.5 延续并加固）
 
 - **信任根在客户端**：客户端内置 `trusted_keys`（Ed25519 公钥映射），`check()` 先验签再比较版本；manifest 任一字段被改、签名缺失、`key_id` 未知都会拒绝该源。
 - **传输**：远程更新源默认只允许 `https`；HTTP 重定向逐跳校验并拒绝 https→http 降级，请求使用 `Accept-Encoding: identity`；`http`、`file://`、UNC、本地盘符必须显式开启 `allow_insecure_http` / `allow_local_sources`，仅用于本地自测或内网。
 - **完整性**：`sha256` 必填（64 位十六进制），下载强制校验；`size` 提供时同时校验。
 - **输入校验**：`version` / `current_version` 使用严格 SemVer 2.0 正则；`app_name` / `channel` 拒绝 Windows 保留名与尾随 `.-`，`channel` 入口统一 `lower()` 归一，`_safe_name` 不再裁剪下划线（`MyApp` 与 `MyApp_` 目录隔离）；manifest 文件名走共享 `validate_manifest_name`（仅 `[A-Za-z0-9._-]+\.json`，拒绝 `CON.json`、任意空格/非法字符、路径分隔符）；manifest `exe` 走共享 `validate_exe_name`；bat 的 `from/to` 版本再次校验；下载目标路径必须位于 `download/` 内；manifest ≤ 1 MiB；下载受 `max_download_size` 硬上限约束（`manifest.size` 缺失时也按上限拦截）；zip 解压限制条目数（默认 20000）、单条目路径长度 ≤ 240 与总大小（默认 2 GiB），拒绝路径穿越、加密条目、符号链接、非常规文件、Windows 非法字符 `* ? " < > |`、前导/尾随空格、尾随点、ADS 冒号、保留设备名、空段以及 Unicode NFC + casefold 归一后的重复条目。
-- **替换事务**：替换前先备份到 `backup/<from>-<时间戳>_<pid>_<uuid>/`；覆盖失败自动回滚旧版，仅 `ok/backup_failed/rolled_back` 且 `AUTOSTART=1` 时重启；等待旧进程超时写 `status=wait_timeout` 并安全中止，不触碰安装目录；结果写入 `update_result.txt`，新版本首次启动通过 `consume_update_result()` 读取。结果行使用顶层 `>> "%RESULT%" echo ...` 且 `backup`/`log` 路径加引号，避免路径含 `&()` 破坏 bat 括号块。
+- **替换事务（1.4.5）**：覆盖命令为 `robocopy /E /IS`，**不再使用 `/PURGE`**，安装目录内不在更新包中的文件会保留（同路径文件仍会被新包覆盖）；仅失败回滚时对备份使用 `/PURGE` 恢复替换前精确状态。替换前先备份到 `backup/<from>-<时间戳>_<pid>_<uuid>/`；覆盖失败自动回滚旧版，仅 `ok/backup_failed/rolled_back` 且 `AUTOSTART=1` 时重启；等待旧进程超时写 `status=wait_timeout` 并安全中止，不触碰安装目录；结果写入 `update_result.txt`，新版本首次启动通过 `consume_update_result()` 读取；成功时保留最近 `backup_keep_count`（默认 3，1..50）份备份并仅清理更旧备份，`install_halt` 与未消费结果引用的备份受保护。结果行使用顶层 `>> "%RESULT%" echo ...` 且 `backup`/`log` 路径加引号，避免路径含 `&()` 破坏 bat 括号块。
 - **并发与结果保留**：更新期间持有非阻塞 `instance.lock`，失败路径必释锁；`UpdateSession` 内调用公开 `download()/extract()` 复用已持有锁，install 成功后锁交给进程 atexit 直到退出；bat 通过 `apply_update_<stamp>.lock` 标识安装活动窗口，`_active_apply_locks()` 统一判定 24 小时内活动锁：`cleanup()` 遇活动锁跳过 staging/download 清理，`_check_install_preconditions()` 遇活动锁直接拒绝新安装；`_install()` 用 `os.open(O_CREAT|O_EXCL)` 原子创建自己的锁文件（写 pid/started_at），并发竞争只有一个成功，bat 启动失败清理锁；`install()` 不提前消费上次结果或删除 `backup/`。
 - **构造期校验**：`trusted_keys` 的 key_id 必须为 16 位小写 hex 且等于公钥指纹，公钥必须为 64 位 hex；`manifest_urls` 在构造时就校验协议，非法配置不会拖到第一次 `check()` 才暴露；Windows 盘符（`C:\...` / `D:/...`）按本地源处理，需显式 `allow_local_sources=True`。签名发布端 `key_id` 固定由公钥推导，不再接受自定义别名。
 - **安装守卫**：`install()` / `download_and_install()` 要求 `sys.frozen` 为真，且 staging 只能是 `work_dir/staging` 或其子目录（拒绝 work_dir 根、download、backup），防止开发态误覆盖 venv 或把备份/下载目录 robocopy 进安装目录；`consume_update_result()` 记录 `last_install`，目标版本已安装成功但进程仍自报旧版本时停止自动更新，当前版本达到目标后自动清理标记。
@@ -25,7 +25,7 @@
 - **发布完整性校验**：GitHub 发布后用 Release API 校验该 tag 附件存在且大小一致（不依赖 `releases/latest` 别名）；Gitee 用 Contents API 校验仓库内 manifest 字节（不走 raw CDN）；同版本重发由 `--republish` 明确允许，低于现有版本必须显式 `--allow-downgrade`，`--force` 不再允许降级。
 - **发布前版本单调（1.4.2 / 1.4.4）**：`publish_release.py` 在构建前抓取各源线上 manifest 版本（Gitee 走 Contents API），线上更高默认拒绝，`--allow-downgrade` 才放行；抓取失败默认失败（离线显式 `--offline-check`）；GitHub 有 token 时按 manifest 附件归属通道并分页枚举 Release：只纳入同名 manifest 附件的 Release（不回退 tag），稳定清单 `latest.json` 跳过 prerelease 与预发布 tag，beta 清单只看同名附件；`bump_version.py` 默认拒绝降级与低于现存 `v*` tag 的版本；workflow 前置校验输入版本大于当前配置版本，且发布成功后才创建/校验 tag（不移动已有 tag），`notes` 留空不传 `--notes` 以保留旧说明。
 - **抗回滚/冻结与过期（1.4.3）**：客户端支持 manifest `expires` 过期拒绝；硬拒绝基线只认已成功安装并消费的 `installed_version` / `installed_published_at`（`highest_seen_*` 只做告警，避免“看到过但未安装”的版本把后续正常更新永久卡死）；`published_at` 仅在 `consume_update_result(status=ok)` 时按 `pending_install` 推进；`channel` 隔离工作目录与 `state.json`；`allow_rollback=True` 仅人工应急且不降低水位，`reset_rollback_state()` 用于显式清空抗回滚水位。这是本地状态级缓解，不等同于 TUF 的离线元数据根/快照签名。
-- **替换失败保护（1.4.3 / 1.4.4）**：唯一备份目录（不覆盖历史备份）；结果行记录带引号的 `backup=`/`log=`；`rollback_failed` 不自动启动 exe；`consume_update_result()` 消费 `rollback_failed` 后持久化 `state.json` 的 `install_halt` 并删除结果文件，之后 `install()` 仍拒绝新更新，必须人工恢复后调用 `clear_install_halt()` 解除；`cleanup()` 清理过期 bat/日志并保留最近 10 份日志，遇活动 apply 锁跳过中间产物清理；`install()` 前置检查同样拒绝已有活动 apply 锁的并发安装。
+- **替换失败保护（1.4.3 / 1.4.4 / 1.4.5）**：唯一备份目录（不覆盖历史备份）；`consume_update_result(status=ok)` 与 `cleanup()` 保留最近 `backup_keep_count` 份备份（默认 3），不删除本轮成功备份，不清理 `install_halt`/未消费结果引用目录；结果行记录带引号的 `backup=`/`log=`；`rollback_failed` 不自动启动 exe；`consume_update_result()` 消费 `rollback_failed` 后持久化 `state.json` 的 `install_halt` 并删除结果文件，之后 `install()` 仍拒绝新更新，必须人工恢复后调用 `clear_install_halt()` 解除；`cleanup()` 清理过期 bat/日志并保留最近 10 份日志，遇活动 apply 锁跳过中间产物清理；`install()` 前置检查同样拒绝已有活动 apply 锁的并发安装。
 - **下载与回读校验（1.4.3）**：`check()` 每次清空旧 `_manifest` 并提供结构化 `last_check_status`；`_download()` 重新校验版本高于当前、未过期、已安装水位与 `max_download_size`；GitHub 回读有 asset id 时下载附件比对字节，Gitee 回读校验 zip 附件存在与大小；manifest 上传/提交失败明确提示需立即重试；幂等 HTTP 请求对 429/5xx 做退避重试并尊重 `Retry-After`，POST 不重试；`--notes` 未传时保留已有 Release 说明，显式空字符串才清空。
 - **附件替换与校验（1.4.4）**：GitHub/Gitee 替换附件前尽量下载备份，上传失败尝试恢复旧包（最多 2 次重试），恢复失败或 manifest 未上传/提交时明确提示“需立即重试同版本发布”；GitHub Release/附件与线上版本列表分页读取（per_page=100）；Gitee manifest 提交 409/422 会刷新最新 sha 重试一次，内容一致则幂等跳过；发布预检在构建前复用 `make_release.py` 的 URL 模板/时间/MinVer 校验，非法配置时 `release/` 零产物；`_verify_manifest_url` 内部请求 `retries=1` 避免与外层重试叠加，`Retry-After` 支持秒数与 HTTP-date；exe/manifest 名称校验以 `app_updater.validate_exe_name` / `validate_manifest_name` 为唯一契约；zip 重复条目按 Unicode NFC + casefold 检测，`make_release --fail-on-sensitive` 拒绝打包疑似配置/密钥文件。
 - **未签名 manifest 不应用于外部分发**：`allow_unsigned=True` 只用于本地测试，客户端默认会拒绝未签名更新。

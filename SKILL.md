@@ -54,7 +54,7 @@ python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1
   --sign-key keys/update_private.key          # 需要 CI/工程骨架时追加 --with-ci
 ```
 
-生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量，含 `STATE_CHANNEL`）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`release/`、`dist/`、`*.spec`、`__pycache__/`（`--config-prefix` 时忽略实际 `release-<prefix>/`）；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。`--with-ci` 额外生成 `.github/workflows/publish-release.yml`（使用 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量，`--config-prefix beta` 时自动替换为 `autoupdate-beta.json` / `autoupdate_config_beta.py`；`bump_version.py` 与 `publish_release.py` 调用都带 `--config "$env:CONFIG_JSON"`；`notes` 空值不传 `--notes` 以保留旧说明）、`.github/workflows/ci.yml`（Python 3.11 + 3.12，ruff + coverage `--fail-under=80` + self_test），从 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复私钥并在结束时清理。
+生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量，含 `STATE_CHANNEL` 与 `BACKUP_KEEP_COUNT`）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`release/`、`dist/`、`*.spec`、`__pycache__/`（`--config-prefix` 时忽略实际 `release-<prefix>/`）；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。`--with-ci` 额外生成 `.github/workflows/publish-release.yml`（使用 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量，`--config-prefix beta` 时自动替换为 `autoupdate-beta.json` / `autoupdate_config_beta.py`；`bump_version.py` 与 `publish_release.py` 调用都带 `--config "$env:CONFIG_JSON"`；`notes` 空值不传 `--notes` 以保留旧说明）、`.github/workflows/ci.yml`（Python 3.11 + 3.12，ruff + coverage `--fail-under=80` + self_test），从 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复私钥并在结束时清理。
 `--sign-key` 存在时会自动读取私钥种子推导 `key_id` 和公钥并写入客户端配置；若私钥在目标目录外，配置只写相对路径 `keys/update_private.key`，发布时用环境变量 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。
 beta 通道用 `--config-prefix beta` 生成独立文件；GitHub `releases/latest` 不包含 prerelease，beta 优先用 Gitee/static 或独立清单地址。
 
@@ -82,6 +82,7 @@ updater = AutoUpdater(
     manifest_urls=cfg.MANIFEST_URLS,
     trusted_keys=cfg.TRUSTED_KEYS,
     channel=cfg.STATE_CHANNEL,           # 与发布通道一致，隔离工作目录与 state.json
+    backup_keep_count=getattr(cfg, "BACKUP_KEEP_COUNT", 3),  # 成功保留最近 1..50 份备份
     log=print,
 )
 result = updater.consume_update_result()  # 上次替换失败要提示用户
@@ -126,12 +127,14 @@ python tools/publish_release.py --version 1.0.0 --notes "首个版本"
 - [ ] `release/<source>/<zip>` 存在，manifest `sha256`/`size`/`version` 正确且带 `signature`。
 - [ ] GitHub Release 附件包含 zip 与 `latest.json`；Gitee Release 含 zip、仓库 `update/latest.json` 已更新。
 - [ ] 客户端 `autoupdate_config.py` 的 `MANIFEST_URLS` 与 `TRUSTED_KEYS` 和配置一致。
-- [ ] 安装目录在用户可写位置（推荐 `%LOCALAPPDATA%\Programs\<App>`），用户数据不在安装目录内。
+- [ ] 安装目录在用户可写位置（推荐 `%LOCALAPPDATA%\Programs\<App>`）；更新不删除包外文件，但用户数据仍建议放 `%APPDATA%` / `%LOCALAPPDATA%`，避免与更新包同路径被覆盖。
+- [ ] 明确备份保留份数（默认 `backup_keep_count=3`，1..50）；更新成功不会立刻删除本轮备份。
 
 ## 硬性约束
 
 - 所有项目身份/路径/仓库/URL 写入 `autoupdate.json` 与 `autoupdate_config.py`，不要写死进 `updater/app_updater.py`。
 - 发版必须用 `bump_version.py` 同步配置与客户端版本；`publish_release.py` 会拒绝版本不一致（客户端也有循环自更新兜底）。
+- 更新覆盖使用 `robocopy /E /IS`（不使用 `/PURGE`），保留安装目录内不在更新包中的文件；仅失败回滚用 `/PURGE` 恢复备份精确状态。成功后按 `backup_keep_count` 保留最近备份并清理更旧备份，`install_halt`/未消费结果引用的备份受保护。
 - 开发态禁止安装替换：库内已检查 `sys.frozen` 与 staging 必须位于更新器工作目录内；活动 `apply_update_*.lock`（24h 内）存在时 `install()` 与 `cleanup()` 都会拒绝/跳过，`install()` 用 `O_CREAT|O_EXCL` 原子创建自己的锁（pid/时间），并发安装只有一个能成功。
 - GitHub 是唯一事实源，Gitee 只是镜像：Issue/PR 提交 GitHub；不要直接向 Gitee 推送分支或改写 tag。
 - 降级与抗回滚：`bump_version.py` / `publish_release.py` 默认拒绝降级，线上版本更高也拒绝（`--allow-downgrade` 仅人工应急）；客户端只按已安装并消费的 `installed_version` / `installed_published_at` 硬拒绝回退 manifest（`highest_seen_*` 仅提示；`allow_rollback=True` 人工应急且不降低水位，确认后可 `reset_rollback_state()`），`expires` 过期直接拒绝；`rollback_failed` 消费后会持久化 `install_halt` 并暂停新更新，必须人工恢复后调用 `clear_install_halt()`。

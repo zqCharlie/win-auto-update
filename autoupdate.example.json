@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "template_version": "1.4.4",
+  "template_version": "1.4.5",
   "app": {
     "name": "YourApp",
     "exe": "YourApp.exe",
