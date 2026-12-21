@@ -2,6 +2,36 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.4] - 2026-12-21
+
+按《win-auto-update v1.4.3 七次复查报告》完成 P1/P2 整改，同步文档并打包发布 GitHub/Gitee。
+
+### 修复与加固（P1）
+- **P1-1 GitHub 线上版本检查按 manifest/通道过滤**：`publish_release._github_online_versions` 分页读取全部 Release（`per_page=100` 循环），只纳入资产列表存在同名 manifest 附件的 Release，找不到附件不再回退 tag（纯源码 tag Release 忽略）；稳定清单 `latest.json` 额外跳过 `prerelease=True` 或 tag 带 SemVer 预发布后缀的 Release；beta 清单 `latest-beta.json` 只看同名附件。新增 `app_updater.manifest_channel()` / `is_stable_channel_manifest()`。发 stable 1.4.4 不再被 1.5.0-beta.1 拦截。
+- **P1-2 发布预检与构建规则统一**：`make_release.py` 抽出共享 `validate_url_template`（占位符白名单 `{version}/{tag}/{name}`，http(s) 带 netloc、无 query/fragment）、`normalize_utc_timestamp_arg`、`validate_release_time_args`、`validate_min_version`；`publish_release.main` 在构建/写盘前校验全部源的 `zip_url_base`、`--expires`、`--min-version`（复用同一函数），第 2 个源配置非法时 `release/` 下不会出现任何新文件。
+- **P1-3 发布 workflow notes 不再无条件传空串**：`examples/workflows/publish-release.yml` 的 Dry run / Publish 步骤仅在 `NOTES` 非空时追加 `--notes`；留空保留线上已有 Release 说明，填写才覆盖；输入说明已更新。
+- **P1-4 `init_project --with-ci` 按前缀参数化**：workflow 增加 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量，校验/同步版本/提交/发布/回读均使用实际配置与客户端文件名，`bump_version.py` 与 `publish_release.py` 调用带 `--config "$env:CONFIG_JSON"`；`_render_scaffold` 按 config/client/guide 精确替换；`SECURITY.md` / `README.md` 使用实际 `AUTOUPDATE_<PREFIX>.md` 等名称；meta 记录 `client_name` / `guide_name` 供 `--upgrade` 使用。
+- **P1-5 install 与活动 apply 锁互斥**：新增共享 `_active_apply_locks()`（24h 内 `apply_update_*.lock`）；`_check_install_preconditions` 检测到活动锁直接拒绝；`_install` 用 `os.open(O_CREAT|O_EXCL)` 原子创建自己的锁并写入 pid/时间，创建失败或启动 bat 失败清理锁；`cleanup()` 复用同一判定。
+
+### 修复与加固（P2）
+- **P2-1 zip 条目名校验**：`_validate_zip_member_name` 额外拒绝 Windows 非法字符 `* ? " < > |`、前导/尾随空格与尾随点。
+- **P2-2 manifest 文件名收紧**：`validate_manifest_name` 改为 `^[A-Za-z0-9._-]+\.json$` 拒绝内部空格与任意非法字符；`init_project` 移除重复正则并复用共享校验。
+- **P2-3 work_dir 与 channel 归一**：`_safe_name` 不再 `strip("_")`，`MyApp` 与 `MyApp_` 使用不同工作目录；`channel` 统一 `lower()` 归一（`Stable`/`stable` 共享目录且 state 统一写 `stable`）。
+- **P2-4 bump 原子写入**：`_atomic_write` 改用 `NamedTemporaryFile` + 含 pid/uuid 的临时名 + `fsync` + `os.replace`，异常清理临时文件。
+- **P2-5 init_project 校验与升级计划**：`--branch` 与发布端一致拒绝 `..`、`//`、首尾 `/`；`--upgrade --print-only` 遇本地冲突时打印“将更新/将保留本地修改”完整计划并 exit 0，不写文件。
+- **P2-6 Gitee manifest 提交冲突重试**：PUT 返回 409/422 时重新 GET 最新 sha 并重试一次；若线上内容已与本地一致则幂等跳过。
+- **P2-7 发布分页与附件恢复**：`publish_github` 附件列表与 `_github_online_versions` 均分页读取；替换附件失败恢复旧字节重试 2 次，恢复失败时输出“需立即重试同版本发布”指引；Gitee 恢复旧附件同样重试 2 次并在失败时明确提示。
+- **P2-8 回读重试与 Retry-After**：`_verify_manifest_url` 内部请求 `retries=1`，避免与外层 5 次重试叠加；`Retry-After` 同时支持秒数与 HTTP-date（`parsedate_to_datetime`）。
+- **P2-9 非 frozen 环境 exe_name 提示**：`AutoUpdater` 未显式传 `exe_name` 且推导值非法时，报错补充“非 frozen 环境请显式传入 exe_name='YourApp.exe'”。
+- **P2-10 CI 与自测**：模板 `ci.yml` 与脚手架 `ci.yml` 启用 `coverage` 并设 `--fail-under=80`；脚手架 CI matrix 扩展为 Python 3.11 + 3.12；`tools/self_test.py` 覆盖 `UpdateSession` 与临时目录 `publish_release --dry-run`。
+- **P2-11 文档同步**：README/SECURITY/SKILL/docs 复用指南/技术方案/CHANGELOG 更新测试数量、manifest 空格规则、notes 语义、v1.4.4 验收清单。
+- **P2-12 双仓镜像**：`.github/workflows/mirror-gitee.yml` 缺 `GITEE_*` 改为失败而非告警跳过；分支/标签不再 `--force`，tag 已存在指向不同则失败告警，推送后 `git ls-remote gitee` 校验一致；README 显著位置写明 GitHub 是唯一事实源、Gitee 为镜像、PR 提交 GitHub。
+
+### 测试与发布
+- 新增第七次复查回归测试：manifest 名称/通道映射、zip 非法字符、work_dir 防碰撞、channel 归一、exe_name 提示、活动 apply 锁与 O_EXCL 创建；共享 URL 模板/时间/min-version 校验、bump 原子写入；GitHub 版本过滤与分页、stable 1.4.4 不被 beta 1.5.0 拦截、发布预检失败零产物、workflow notes/config 参数化、beta 脚手架 CI 与验证片段、branch 校验与 print-only 计划、Gitee sha 冲突重试、GitHub 分页/恢复失败、Retry-After HTTP-date、回读不叠加重试、镜像 workflow 与 CI 断言。
+- 全量测试 164 项（161 通过、3 项 Windows-only 跳过），`ruff check .` 通过，`tools/self_test.py` 通过；`init_project --with-ci` 生成工程独立测试同步通过。
+- 按长期约定更新版本到 1.4.4，本地 commit/tag、同步 GitHub/Gitee `main`、双端创建 `v1.4.4` tag 与 Release，并提供完整源码 zip。
+
 ## [1.4.3] - 2026-12-21
 
 按《win-auto-update 六次复查与全面优化建议》完成 P1/P2/P3 整改，并按要求同步打包发布源码版本（GitHub/Gitee tag + Release）。
