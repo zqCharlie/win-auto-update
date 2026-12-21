@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.3。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.5。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -58,7 +58,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-__version__ = "1.4.4"
+__version__ = "1.4.5"
 
 __all__ = [
     "VERSION_RE",
@@ -388,10 +388,10 @@ if exist "%BACKUP%" goto backup_failed
 robocopy "%APPDIR%" "%BACKUP%" /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
 if errorlevel 8 goto backup_failed
 
-rem ---- 3) copy staging over app dir (retry up to 10 rounds) ----
+rem ---- 3) merge staging into app dir without /PURGE (preserve files not in package) ----
 set "N=0"
 :copy
-robocopy "%STAGING%" "%APPDIR%" /E /PURGE /IS /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
+robocopy "%STAGING%" "%APPDIR%" /E /IS /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
 set "RC=%ERRORLEVEL%"
 if %RC% LSS 8 if exist "%APPDIR%\%EXENAME%" goto ok
 set /a N+=1
@@ -421,7 +421,7 @@ set "SHOWLOG="
 goto write_result
 
 :rollback
-rem ---- 4) copy failed: roll back from backup, never start the new exe ----
+rem ---- 4) copy failed: restore exact pre-update state from backup (purge partial new files) ----
 robocopy "%BACKUP%" "%APPDIR%" /E /PURGE /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /LOG+:"%LOG%"
 set "RRC=%ERRORLEVEL%"
 set "SHOWBACKUP=1"
@@ -727,6 +727,7 @@ class AutoUpdater:
         max_extract_size: int = _DEFAULT_MAX_EXTRACT_BYTES,
         max_extract_entries: int = _DEFAULT_MAX_EXTRACT_ENTRIES,
         exe_verifier: Callable[[Path], None] | None = None,
+        backup_keep_count: int = 3,
     ) -> None:
         self.app_name = str(app_name)
         if not _APP_RE.match(self.app_name):
@@ -761,6 +762,15 @@ class AutoUpdater:
         self.check_budget = check_budget
         self.failure_backoff = max(0, int(failure_backoff))
         self.allow_rollback = bool(allow_rollback)
+        if isinstance(backup_keep_count, bool):
+            raise ValueError("backup_keep_count 必须为 1..50 的整数")
+        try:
+            keep = int(backup_keep_count)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("backup_keep_count 必须为 1..50 的整数") from exc
+        if keep < 1 or keep > 50:
+            raise ValueError("backup_keep_count 必须为 1..50 的整数")
+        self.backup_keep_count = keep
         self.max_manifest_size = max_manifest_size
         self.max_download_size = max(0, int(max_download_size or 0)) or _DEFAULT_MAX_EXTRACT_BYTES
         self.max_extract_size = max_extract_size
@@ -1505,6 +1515,82 @@ class AutoUpdater:
             return result
 
     # ------------------------------------------------------------------ 安装
+    def _protected_backup_paths(self) -> list[Path]:
+        """返回必须保留的备份路径：install_halt 记录与未消费 update_result.txt 引用的备份。"""
+        protected: list[Path] = []
+        state = self._load_state()
+        halt = state.get("install_halt")
+        if isinstance(halt, dict):
+            res = halt.get("result")
+            if isinstance(res, dict) and res.get("backup"):
+                protected.append(Path(str(res["backup"])))
+        try:
+            for line in self.result_file.read_text("utf-8", errors="replace").splitlines():
+                if line.startswith("backup="):
+                    val = line.split("=", 1)[1].strip()
+                    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                        val = val[1:-1]
+                    if val:
+                        protected.append(Path(val))
+                    break
+        except OSError:
+            pass
+        return protected
+
+    def _iter_backup_dirs(self) -> list[Path]:
+        """列出 backup 根下受管备份目录（不跟随符号链接），按新到旧排序。"""
+        if not self.backup_dir.is_dir():
+            return []
+        found: list[tuple[int, str, Path]] = []
+        try:
+            for p in self.backup_dir.iterdir():
+                try:
+                    if p.is_symlink() or not p.is_dir():
+                        continue
+                    found.append((p.stat().st_mtime_ns, p.name, p))
+                except OSError:
+                    continue
+        except OSError:
+            return []
+        found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [p for _, _, p in found]
+
+    def _prune_backups(self, keep: int | None = None, protect: Sequence[Path | str] | None = None) -> list[Path]:
+        """只清理超出保留份数的旧备份目录；保护 install_halt/未消费结果/本轮备份。"""
+        keep_n = self.backup_keep_count if keep is None else int(keep)
+        if keep_n < 1:
+            keep_n = 1
+        protected: set[Path] = set()
+        for raw in list(protect or []) + self._protected_backup_paths():
+            if not raw:
+                continue
+            try:
+                protected.add(Path(str(raw)).resolve())
+            except Exception:
+                continue
+        dirs = self._iter_backup_dirs()
+        keep_set: set[Path] = set(protected)
+        for p in dirs[:keep_n]:
+            try:
+                keep_set.add(p.resolve())
+            except Exception:
+                continue
+        removed: list[Path] = []
+        for p in dirs:
+            try:
+                if p.resolve() in keep_set:
+                    continue
+                shutil.rmtree(p, ignore_errors=True)
+                removed.append(p)
+            except OSError:
+                continue
+        try:
+            if self.backup_dir.is_dir() and not any(self.backup_dir.iterdir()):
+                self.backup_dir.rmdir()  # 仅当目录为空时删除
+        except OSError:
+            pass
+        return removed
+
     def _active_apply_locks(self, max_age: float = 24 * 3600) -> list[Path]:
         """返回 work_dir 中 24h 内仍活动的 apply_update_*.lock（bat 替换脚本运行标记）。"""
         active: list[Path] = []
@@ -1750,7 +1836,7 @@ class AutoUpdater:
     def consume_update_result(self) -> dict | None:
         """读取并消费上一轮替换结果（status=ok / backup_failed / rolled_back / rollback_failed / wait_timeout）。
 
-        - 成功：清理 backup 目录与结果文件，返回 dict；
+        - 成功：保留最近 backup_keep_count 份备份并清理更旧备份，删除结果文件，返回 dict；
         - 失败：保留 backup 供人工恢复，返回 dict（含 status/rc/rollback_rc）供 UI 提示。
         """
         tmp = self.result_file.with_name(f".result.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -1785,23 +1871,8 @@ class AutoUpdater:
         status = result.get("status", "")
         if status == "ok":
             backup_raw = result.get("backup")
-            removed_specific = False
-            if backup_raw:
-                try:
-                    bp = Path(backup_raw).resolve()
-                    root = self.backup_dir.resolve()
-                    if bp == root or root in bp.parents:
-                        shutil.rmtree(bp, ignore_errors=True)
-                        removed_specific = True
-                except Exception:
-                    pass
-            if not removed_specific:
-                shutil.rmtree(self.backup_dir, ignore_errors=True)
-            else:
-                try:
-                    self.backup_dir.rmdir()  # 仅当目录为空时删除
-                except OSError:
-                    pass
+            # 不删除本轮成功备份：保留最近 backup_keep_count 份，供人工回滚/恢复；只清理更旧备份
+            self._prune_backups(self.backup_keep_count, protect=[backup_raw] if backup_raw else None)
             if "to" in result:
                 with self._lock:
                     state = self._load_state()
@@ -1896,8 +1967,9 @@ class AutoUpdater:
             self._emit("[update] 另一个更新实例正在运行，跳过 cleanup")
             return
         try:
-            # 批处理启动后会写 apply_update_<stamp>.lock；24h 内存在活动锁时说明安装脚本正在运行，不能删 staging/download
-            if self._active_apply_locks():
+            # 批处理启动后会写 apply_update_<stamp>.lock；24h 内存在活动锁时说明安装脚本正在运行，不能删 staging/download/备份
+            apply_active = bool(self._active_apply_locks())
+            if apply_active:
                 self._emit("[update] 检测到正在运行的替换脚本锁，跳过清理 staging/download")
             else:
                 try:
@@ -1934,6 +2006,10 @@ class AutoUpdater:
                             old_log.unlink()
                         except OSError:
                             pass
+                if not apply_active:
+                    removed = self._prune_backups(self.backup_keep_count)
+                    if removed:
+                        self._emit(f"[update] 已清理 {len(removed)} 份过期备份，保留最近 {self.backup_keep_count} 份")
             except Exception:
                 pass
         finally:
