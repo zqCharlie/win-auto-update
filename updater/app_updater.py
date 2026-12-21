@@ -58,7 +58,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-__version__ = "1.4.3"
+__version__ = "1.4.4"
 
 __all__ = [
     "VERSION_RE",
@@ -77,6 +77,8 @@ __all__ = [
     "public_key_id",
     "validate_exe_name",
     "validate_manifest_name",
+    "manifest_channel",
+    "is_stable_channel_manifest",
     "render_apply_bat",
 ]
 
@@ -98,7 +100,7 @@ APP_NAME_RE = re.compile(
 )
 _APP_RE = APP_NAME_RE
 PLATFORM_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,31})$")
-_MANIFEST_NAME_RE = re.compile(r"^[^\\/:*?\"<>|]+\.json$")
+_MANIFEST_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IS_WINDOWS = os.name == "nt"
 try:  # 可选加速：已安装 cryptography 时优先用 OpenSSL/Rust 实现，保持相同密钥/签名字节格式
@@ -175,6 +177,26 @@ def validate_manifest_name(value: str, label: str = "manifest_name") -> str:
     if not stem or stem != stem.rstrip(" .") or stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
         raise ValueError(f"非法的 {label}: {value!r}（Windows 保留名或尾随点/空格）")
     return text
+
+
+def manifest_channel(manifest_name: str) -> str:
+    """由 manifest 文件名（latest.json / latest-beta.json）推导所属通道（stable / beta）。"""
+    text = str(manifest_name or "").strip()
+    try:
+        text = validate_manifest_name(text, "manifest_name")
+    except ValueError:
+        return "stable"
+    lower = text.lower()
+    if lower == "latest.json":
+        return "stable"
+    if lower.startswith("latest-") and lower.endswith(".json") and len(lower) > len("latest-.json"):
+        return lower[len("latest-"):-len(".json")]
+    return "stable"
+
+
+def is_stable_channel_manifest(manifest_name: str) -> bool:
+    """稳定通道清单：只有名为 latest.json（忽略大小写）的清单才按稳定通道过滤预发布 Release。"""
+    return manifest_channel(manifest_name) == "stable"
 
 
 # ---------------------------------------------------------------------------
@@ -528,9 +550,9 @@ def _validate_zip_member_name(raw: str) -> str:
     for seg in body.split("/"):
         if not seg or seg in (".", ".."):
             raise UpdateError(f"压缩包包含非法路径: {raw}")
-        if seg != seg.rstrip(" ."):
-            raise UpdateError(f"压缩包条目名含尾随点或空格: {raw}")
-        if ":" in seg or any(ord(ch) < 32 for ch in seg):
+        if seg != seg.strip() or seg.endswith("."):
+            raise UpdateError(f"压缩包条目名含前导/尾随空格或尾随点: {raw}")
+        if any(ch in seg for ch in '*?"<>|') or ":" in seg or any(ord(ch) < 32 for ch in seg):
             raise UpdateError(f"压缩包条目名含非法字符: {raw}")
         if seg.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
             raise UpdateError(f"压缩包条目使用了 Windows 保留设备名: {raw}")
@@ -775,13 +797,22 @@ class AutoUpdater:
         # 打包后 sys.executable 就是 exe 自身的绝对路径（onefile / onedir 都一样）
         self.exe_path = Path(sys.executable).resolve()
         self.app_dir = self.exe_path.parent
-        self.exe_name = exe_name or self.exe_path.name
-        self.exe_name = validate_exe_name(self.exe_name, "exe_name")
+        raw_exe_name = exe_name or self.exe_path.name
+        try:
+            self.exe_name = validate_exe_name(raw_exe_name, "exe_name")
+        except ValueError as exc:
+            if exe_name is None and not getattr(sys, "frozen", False):
+                raise ValueError(
+                    f"{exc}；非 frozen 环境请显式传入 exe_name='YourApp.exe'"
+                ) from exc
+            raise
 
         local = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or tempfile.gettempdir()
-        self._safe_name = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in self.app_name).strip("_") or "app"
-        # 通道隔离：stable 保持旧目录兼容；beta/其他通道使用独立 work_dir 与 state，互不影响抗回滚水位
-        if self.channel.lower() == "stable":
+        # 不做 strip("_")：MyApp 与 MyApp_ 必须映射到不同工作目录，避免共享 state/水位/锁
+        self._safe_name = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in self.app_name) or "app"
+        # 通道隔离：入口统一 lower() 归一；stable 保持旧目录兼容，其他通道独立 work_dir 与 state
+        self.channel = str(self.channel).strip().lower()
+        if self.channel == "stable":
             work_leaf = self._safe_name
         else:
             work_leaf = f"{self._safe_name}-{self.channel}"
@@ -1474,7 +1505,30 @@ class AutoUpdater:
             return result
 
     # ------------------------------------------------------------------ 安装
+    def _active_apply_locks(self, max_age: float = 24 * 3600) -> list[Path]:
+        """返回 work_dir 中 24h 内仍活动的 apply_update_*.lock（bat 替换脚本运行标记）。"""
+        active: list[Path] = []
+        cutoff = time.time() - max_age
+        try:
+            if not self.work_dir.is_dir():
+                return active
+            for lp in sorted(self.work_dir.glob("apply_update_*.lock")):
+                try:
+                    if lp.is_file() and lp.stat().st_mtime >= cutoff:
+                        active.append(lp)
+                except OSError:
+                    continue
+        except Exception:
+            return []
+        return active
+
     def _check_install_preconditions(self, staging: Path) -> None:
+        active_locks = self._active_apply_locks()
+        if active_locks:
+            raise UpdateError(
+                "已有更新正在安装（检测到 apply_update 锁），请等待其结束或重启程序后再试"
+                f"（{active_locks[0].name}）"
+            )
         state = self._load_state()
         halt = state.get("install_halt")
         if isinstance(halt, dict) and halt.get("status") == "rollback_failed":
@@ -1591,38 +1645,57 @@ class AutoUpdater:
             bat = self.work_dir / f"apply_update_{stamp}.bat"
             log_path = self.work_dir / f"apply_update_{stamp}.log"
             lock_path = self.work_dir / f"apply_update_{stamp}.lock"
+            # 原子创建活动锁（O_CREAT|O_EXCL）：与并发 install() 竞争时只有一个能成功，
+            # 避免“检查旧锁”与“写入自己的锁”之间被另一个实例插入导致并发 robocopy/回滚。
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError as exc:
+                raise UpdateError("已有更新正在安装（apply_update 锁已存在），请等待其结束或重启程序后再试") from exc
+            except OSError as exc:
+                raise UpdateError(f"无法创建安装活动锁 {lock_path}: {exc}") from exc
+            try:
+                os.write(fd, f"pid={os.getpid()}\nstarted_at={time.time():.0f}\n".encode("ascii"))
+            finally:
+                os.close(fd)
             from_safe = self.current_version.replace("/", "_")
             backup_path = self.backup_dir / f"{from_safe}-{stamp}"
-            _write_bat(
-                bat,
-                render_apply_bat(
-                    str(self.app_dir),
-                    str(staging),
-                    os.getpid(),
-                    self.exe_name,
-                    restart,
-                    backup=str(backup_path),
-                    work_dir=str(self.work_dir),
-                    log_path=str(log_path),
-                    lock_path=str(lock_path),
-                    from_version=self.current_version,
-                    to_version=version,
-                ),
-            )
+            try:
+                _write_bat(
+                    bat,
+                    render_apply_bat(
+                        str(self.app_dir),
+                        str(staging),
+                        os.getpid(),
+                        self.exe_name,
+                        restart,
+                        backup=str(backup_path),
+                        work_dir=str(self.work_dir),
+                        log_path=str(log_path),
+                        lock_path=str(lock_path),
+                        from_version=self.current_version,
+                        to_version=version,
+                    ),
+                )
 
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            # 不提前消费/删除上一轮 update_result.txt 与 backup：
-            # 新脚本成功写入结果时会覆盖结果文件；若脚本启动失败，仍保留上次结果给主程序展示。
-            # 用 bat.name + cwd 启动，避开 cmd /c 对带空格路径的引号解析问题
-            subprocess.Popen(
-                ["cmd.exe", "/c", bat.name],
-                cwd=str(self.work_dir),
-                creationflags=flags,
-                close_fds=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                # 不提前消费/删除上一轮 update_result.txt 与 backup：
+                # 新脚本成功写入结果时会覆盖结果文件；若脚本启动失败，仍保留上次结果给主程序展示。
+                # 用 bat.name + cwd 启动，避开 cmd /c 对带空格路径的引号解析问题
+                subprocess.Popen(
+                    ["cmd.exe", "/c", bat.name],
+                    cwd=str(self.work_dir),
+                    creationflags=flags,
+                    close_fds=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except BaseException:
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                raise
             self._emit(f"[update] 已启动替换脚本: {bat.name}")
             # 记录待消费安装；只有 consume_update_result() 返回 status=ok 时才推进抗回滚硬水位
             try:
@@ -1824,20 +1897,7 @@ class AutoUpdater:
             return
         try:
             # 批处理启动后会写 apply_update_<stamp>.lock；24h 内存在活动锁时说明安装脚本正在运行，不能删 staging/download
-            active_apply = False
-            try:
-                cutoff_lock = time.time() - 24 * 3600
-                if self.work_dir.is_dir():
-                    for lp in self.work_dir.glob("apply_update_*.lock"):
-                        try:
-                            if lp.is_file() and lp.stat().st_mtime >= cutoff_lock:
-                                active_apply = True
-                                break
-                        except OSError:
-                            pass
-            except Exception:
-                active_apply = False
-            if active_apply:
+            if self._active_apply_locks():
                 self._emit("[update] 检测到正在运行的替换脚本锁，跳过清理 staging/download")
             else:
                 try:
