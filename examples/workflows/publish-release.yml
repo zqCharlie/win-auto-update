@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       notes:
-        description: "更新说明"
+        description: "更新说明（留空保留线上已有 Release 说明；填写则覆盖）"
         required: false
         default: ""
         type: string
@@ -34,6 +34,10 @@ jobs:
     # 只允许在分支上触发，禁止在 tag 上 dispatch（避免 git push origin HEAD:<tag> 语义错误）
     if: github.ref_type == 'branch'
     runs-on: windows-latest
+    env:
+      # 项目配置文件（由 init_project.py 按 --config-prefix 替换为实际文件名）
+      CONFIG_JSON: autoupdate.json
+      CLIENT_CONFIG: autoupdate_config.py
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,18 +78,18 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          python -c "import json,os,sys; sys.path.insert(0,'updater'); from app_updater import VERSION_RE, parse_version; v=os.environ['VERSION'].strip().lstrip('vV'); cur=str(json.load(open('autoupdate.json',encoding='utf-8'))['app']['version']).strip(); assert VERSION_RE.match(v), '版本格式不合法: '+v; assert parse_version(v) > parse_version(cur), '版本 '+v+' 必须大于 autoupdate.json 当前版本 '+cur+'（同版本重发请手工运行 publish_release.py --version '+cur+' --republish）'; print('version ok:', v, '>', cur)"
+          python -c "import json,os,sys; sys.path.insert(0,'updater'); from app_updater import VERSION_RE, parse_version; v=os.environ['VERSION'].strip().lstrip('vV'); p=os.environ['CONFIG_JSON']; cur=str(json.load(open(p,encoding='utf-8'))['app']['version']).strip(); assert VERSION_RE.match(v), '版本格式不合法: '+v; assert parse_version(v) > parse_version(cur), '版本 '+v+' 必须大于 '+p+' 当前版本 '+cur+'（同版本重发请手工运行 publish_release.py --config '+p+' --version '+cur+' --republish）'; print('version ok:', v, '>', cur)"
 
       - name: Sync version to config
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
-        run: python tools/bump_version.py "$env:VERSION"
+        run: python tools/bump_version.py "$env:VERSION" --config "$env:CONFIG_JSON"
 
-      - name: Resolve project config from autoupdate.json
+      - name: Resolve project config
         shell: pwsh
         run: |
-          python -c "import json,os,pathlib; c=json.load(open('autoupdate.json',encoding='utf-8')); dist=pathlib.Path(c['paths']['dist']); is_exe=dist.suffix.lower()=='.exe'; build=dist.stem if is_exe else dist.name; parent=dist.parent; lines=['APP_NAME='+c['app']['name'],'EXE_NAME='+c['app']['exe'],'BUILD_NAME='+build,'BUILD_MODE='+('onefile' if is_exe else 'onedir'),'DIST_PARENT='+parent.as_posix(),'DIST_PATH='+dist.as_posix()]; open(os.environ['GITHUB_ENV'],'a',encoding='utf-8').write('\n'.join(lines)+'\n')"
+          python -c "import json,os,pathlib; c=json.load(open(os.environ['CONFIG_JSON'],encoding='utf-8')); dist=pathlib.Path(c['paths']['dist']); is_exe=dist.suffix.lower()=='.exe'; build=dist.stem if is_exe else dist.name; parent=dist.parent; lines=['APP_NAME='+c['app']['name'],'EXE_NAME='+c['app']['exe'],'BUILD_NAME='+build,'BUILD_MODE='+('onefile' if is_exe else 'onedir'),'DIST_PARENT='+parent.as_posix(),'DIST_PATH='+dist.as_posix()]; open(os.environ['GITHUB_ENV'],'a',encoding='utf-8').write('\n'.join(lines)+'\n')"
 
       - name: Quick tests
         shell: pwsh
@@ -101,7 +105,7 @@ jobs:
           # 只提交版本号并推送分支；tag 在发布成功后再确保存在，避免失败留孤儿 tag 或被重发移动
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add autoupdate.json autoupdate_config.py
+          git add "$env:CONFIG_JSON" "$env:CLIENT_CONFIG"
           if (Test-Path pyproject.toml) { git add pyproject.toml }
           if (-not (git diff --cached --quiet)) {
             git commit -m "chore(release): v$env:VERSION"
@@ -135,7 +139,12 @@ jobs:
           VERSION: ${{ inputs.version }}
           NOTES: ${{ inputs.notes }}
         # dry-run 与正式发布共用 release/<source>/；发布脚本发现同版本会自动按 --republish 处理
-        run: python tools/publish_release.py --version "$env:VERSION" --notes "$env:NOTES" --dry-run
+        # notes 留空时不传 --notes（publish_release 语义：未传=保留线上已有说明，显式 ""=清空）
+        run: |
+          $args = @('tools/publish_release.py', '--config', "$env:CONFIG_JSON", '--version', "$env:VERSION")
+          if (-not [string]::IsNullOrWhiteSpace($env:NOTES)) { $args += @('--notes', "$env:NOTES") }
+          $args += '--dry-run'
+          python @args
 
       - name: Publish to update sources
         shell: pwsh
@@ -144,7 +153,10 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           VERSION: ${{ inputs.version }}
           NOTES: ${{ inputs.notes }}
-        run: python tools/publish_release.py --version "$env:VERSION" --notes "$env:NOTES" --skip-missing-tokens
+        run: |
+          $args = @('tools/publish_release.py', '--config', "$env:CONFIG_JSON", '--version', "$env:VERSION", '--skip-missing-tokens')
+          if (-not [string]::IsNullOrWhiteSpace($env:NOTES)) { $args += @('--notes', "$env:NOTES") }
+          python @args
 
       - name: Ensure release tag at version commit (never move existing tag)
         shell: pwsh
