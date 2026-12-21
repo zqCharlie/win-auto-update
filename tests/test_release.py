@@ -15,6 +15,7 @@ for p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
         sys.path.insert(0, p)
 
 import app_updater as au
+import bump_version
 import keygen
 import make_release
 
@@ -407,6 +408,90 @@ class SixReviewReleaseTests(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(os.stat(self.keyfile).st_mode & 0o777, 0o600)
             self.assertEqual(os.stat(backups[0]).st_mode & 0o777, 0o600)
+
+class SevenReviewReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="release-test-")
+        self.tmp = Path(self._tmp.name)
+        self._old_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.dist = self.tmp / "dist"
+        self.dist.mkdir()
+        (self.dist / "MyApp.exe").write_bytes(b"MZ" + b"\x00" * 100)
+        (self.dist / "data.bin").write_bytes(b"payload")
+        self.out = self.tmp / "release"
+        self.keyfile = self.tmp / "keys" / "update_private.key"
+        with contextlib.redirect_stdout(io.StringIO()):
+            keygen.main(["--out", str(self.keyfile)])
+
+    def tearDown(self):
+        os.chdir(self._old_cwd)
+        self._tmp.cleanup()
+
+    def run_release(self, *extra, expect_fail=False):
+        argv = ["--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist), "--out", str(self.out), *extra]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = make_release.main(argv)
+        except SystemExit as exc:
+            if not expect_fail:
+                raise
+            return None, str(exc), buf.getvalue()
+        if expect_fail:
+            self.fail(f"预期失败但成功: {buf.getvalue()}")
+        return rc, "", buf.getvalue()
+
+    def test_url_template_shared_validation(self):
+        self.assertEqual(
+            make_release.validate_url_template("https://gitee.com/a/b/releases/download/{tag}",
+                                               "1.2.0", "v1.2.0", "MyApp-1.2.0-win64.zip",
+                                               "zip_url_base"),
+            "https://gitee.com/a/b/releases/download/v1.2.0",
+        )
+        self.assertEqual(
+            make_release.validate_url_template("https://example.com/{version}/{name}",
+                                               "1.2.0", "v1.2.0", "MyApp-1.2.0-win64.zip"),
+            "https://example.com/1.2.0/MyApp-1.2.0-win64.zip",
+        )
+        for bad in ("https://example.com/{bad}", "https://example.com/{tag}?x=1",
+                    "https://example.com/{tag}#frag", "ftp://example.com/{tag}", "https:///missing-host"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                make_release.validate_url_template(bad, "1.2.0", "v1.2.0", "MyApp-1.2.0-win64.zip")
+        _, msg, _ = self.run_release("--url-base", "https://example.com/{bad}", expect_fail=True)
+        self.assertIn("不支持的占位符", msg)
+        self.assertFalse(self.out.exists())
+
+    def test_min_version_and_time_helpers(self):
+        _, msg, _ = self.run_release("--min-version", "9.9.9", expect_fail=True)
+        self.assertIn("不能高于 --version", msg)
+        self.assertIsNone(make_release.validate_min_version(None, "1.2.0"))
+        self.assertEqual(make_release.validate_min_version("v1.1.0", "1.2.0"), "1.1.0")
+        with self.assertRaises(SystemExit):
+            make_release.validate_min_version("bad", "1.2.0")
+        exp, pub = make_release.validate_release_time_args(None, None)
+        self.assertIsNone(exp)
+        self.assertIsNone(pub)
+        with self.assertRaises(SystemExit):
+            make_release.validate_release_time_args("not-a-time", None)
+        with self.assertRaises(SystemExit):
+            make_release.validate_release_time_args(None, "2026-01-01T00:00:00")
+        with self.assertRaises(SystemExit):
+            make_release.validate_release_time_args("2000-01-01T00:00:00Z", None)
+
+    def test_bump_atomic_write_uses_unique_temp_and_cleans_on_failure(self):
+        target = self.tmp / "version.txt"
+        target.write_text("old", "utf-8")
+        with mock.patch.object(bump_version.os, "replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                bump_version._atomic_write(target, "new")
+        self.assertEqual(target.read_text("utf-8"), "old")
+        leftovers = [p for p in self.tmp.iterdir() if p.name.startswith(".version.txt.") and p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+        bump_version._atomic_write(target, "new2")
+        self.assertEqual(target.read_text("utf-8"), "new2")
+        self.assertEqual([p for p in self.tmp.iterdir() if p.name.endswith(".tmp")], [])
+
 
 if __name__ == "__main__":
     unittest.main()
