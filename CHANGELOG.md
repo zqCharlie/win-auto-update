@@ -2,6 +2,38 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.3] - 2026-12-21
+
+按《win-auto-update 六次复查与全面优化建议》完成 P1/P2/P3 整改，并按要求同步打包发布源码版本（GitHub/Gitee tag + Release）。
+
+### 修复与加固（P1）
+- **P1-1 回滚失败持久化暂停**：`consume_update_result()` 遇到 `status=rollback_failed` 后把 `install_halt` 写入 `state.json` 并删除结果文件；即使结果文件已被消费，`install()` 仍读取 state 拒绝新更新，直到调用 `clear_install_halt()` 人工确认。bat 仅 `ok/backup_failed/rolled_back` 且 `AUTOSTART=1` 时重启，`rollback_failed` 永不自动启动。
+- **P1-2 抗回滚水位与通道路由**：硬拒绝基线只认已成功安装消费的 `installed_version` / `installed_published_at`；`highest_seen_*` 只做日志提示，不再因“曾看到更高版本”阻断后续正常版本；`published_at` 仅在 `consume_update_result(status=ok)` 按 `pending_install` 推进；`allow_rollback` 不降低水位；新增 `reset_rollback_state()`。`channel` 参数隔离工作目录（`AppUpdater/<app>-<channel>`）与 `state.json`，`--config-prefix` 同步生成 `latest-<prefix>.json`、`release-<prefix>`、客户端 `STATE_CHANNEL` 并在示例/脚手架透传。
+- **P1-3 bat 引号与清理互斥**：`apply_update_*.bat` 结果行改为顶层 `>> "%RESULT%" echo ...`，`backup=`/`log=` 路径带引号，避免括号块遇到 `&()` 路径炸裂；新增 `apply_update_*.lock`（写 PID、退出删除）并在安装成功且 `AUTOSTART=1` 时由 bat 保留/管理，`cleanup()` 检测到 24h 内活动锁时跳过删除 staging/download；`UpdateSession` 在 install 成功后通过 `keep_lock_after_install()` 保留实例锁给 atexit。
+- **P1-4 线上版本检查**：GitHub 有 token 时枚举 Releases API（含 prerelease）并优先读取 manifest 附件版本；无 token 的 404 会与公开 Releases API 交叉确认（403/401/非空列表/私有仓库均显式失败，不误判为未发布）；Gitee 双路由 404 重试一次；幂等请求对 429/5xx/网络错误做指数退避+抖动，尊重 `Retry-After`。
+- **P1-5 签名私钥走 CI Secret**：`examples/workflows/publish-release.yml` 新增 `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复步骤：写入 `RUNNER_TEMP` 临时私钥、设置 `AUTOUPDATE_SIGN_KEY`、限制权限（icacls）并在 `always()` 清理；workflow 同时 `git add pyproject.toml`。
+
+### 修复与加固（P2）
+- **P2-1 `UpdateSession` 可重入锁**：会话内直接调用 `updater.download()`/`extract()` 复用已持有的实例锁，不再自锁失败；install 成功后锁交给 atexit，退出 `with` 不释放。
+- **P2-2 清理与活动安装互斥**：见 P1-3，活动 apply 锁存在时跳过 staging/download 清理，超 24h 的旧锁与旧产物照常清理。
+- **P2-3 static 回读**：`publish_release.py` 新增 `--verify-static`，对 static 源回读 `manifest_url` 做 version/sha256/size 校验；未开启时结果标记 manual 并提示手工校验，不再误导为已回读。
+- **P2-4 发布前预检**：`publish_release.py` 在构建任何源之前一次性校验全部选中源（名称合法唯一、type 白名单、tag_prefix/repo/branch/manifest_path、static 校验需要 http(s) URL、out 目录不冲突），避免部分源发布后才报错。
+- **P2-5 `--expires` 约束**：`make_release.py` 要求 `expires > now + 1h` 且 `expires > published_at`；`publish_release.py` 新增 `--expires` 透传配置/命令行值。
+- **P2-6 check/download 状态清理与重校验**：`check()` 开头清空 `_manifest`，只有本次确认更新时才保留；`_download()` 下载前再次校验版本高于当前、未过期、已安装版本/发布时间水位、大小上限。新增结构化 `last_check_status` / `get_last_check_status()`，区分 `update/up_to_date/failed/rollback_blocked/backoff/throttled/install_not_effective`。
+- **P2-7 下载大小上限**：新增 `max_download_size`；`manifest.size` 超过上限直接拒绝，缺少 `size` 时仍以 `max_download_size` 强制拦截（Content-Length 与流式累计双重检查）。
+- **P2-8 名称校验统一**：manifest 的 `exe` 使用共享 `validate_exe_name`；`APP_NAME_RE` 拒绝 Windows 保留名与尾随 `.-`；新增共享 `validate_manifest_name` 拒绝 `CON.json`、含空格/尾随空白、路径分隔符与非 `.json`，在 `make_release.py`/`publish_release.py`/`init_project.py` 统一引用。
+- **P2-9 回读校验加强**：GitHub 回读若有 asset id 则下载附件与本地字节比对；Gitee 回读校验 Release zip 附件存在与大小；zip 上传成功但 manifest 上传/提交失败时明确提示“需立即重试同版本发布”。
+- **P2-10 notes 语义**：`publish_release.py` 未传 `--notes`（`None`）时 PATCH/更新表单不发送 body，保留已有 Release 说明；显式 `--notes ""` 才清空。
+- **P2-11 打包安全**：`make_release.py` 单文件 `--src` 为符号链接时拒绝；Gitee 100MB 限制只精确匹配 `gitee.com` 及其子域；`--url-base http://` 打印明文告警；新增 `--fail-on-sensitive`，疑似配置/密钥文件直接失败；zip 重复检测使用 Unicode NFC + casefold，路径长度上限 240；Ed25519 检测到 `cryptography` 时自动走加速实现，仍保留纯 Python 回退。
+- **P2-12 发布 HTTP 重试**：`publish_release.py` 的 GET/DELETE/PUT 等幂等请求对 429/5xx/网络错误默认最多 3 次指数退避+抖动重试并尊重 `Retry-After`；POST 不重试；manifest 回读默认尝试 5 次。
+- **P2-13 脚手架与工具链**：`init_project.py --with-ci` 额外安装 `.github/workflows/publish-release.yml`，`pyproject.toml` version 跟随初始版本（升级时读取配置版本）；CI 增加跨平台 matrix、`timeout-minutes` 与 `concurrency`；`--config-prefix` 默认派生 manifest/out/channel 并让 `.gitignore` 忽略 `dist/`、`*.spec` 与实际 out；`bump_version.py` 同步 `pyproject.toml`、旧版本非法直接失败、支持 `--dry-run`/`--check`、tag 创建失败回滚配置文件；`keygen.py --force` 覆盖前备份旧私钥到 `.bak.<时间戳>`（0600）并使用 0600 临时文件原子替换。
+- **P2-14 文档同步**：README/SECURITY/SKILL/复用指南/技术方案/CHANGELOG 同步以上行为、参数与示例。
+
+### 测试与发布
+- 新增第六次复查回归测试：回滚失败持久化 halt 与解除、仅按已安装基线拦截与 `published_at` 推进、通道隔离、bat 引号/apply 锁、会话重入锁与安装后保留锁、活动锁清理跳过、下载重校验/缺 size 上限、NFC 重复与超长路径、结构化 check 状态；`make_release` expires/敏感文件/HTTP 告警/NFC 校验、`keygen` 备份权限、bump 事务与 tag 回滚、发布预检/static 回读/notes None/线上私有仓库区分/manifest 失败提示/脚手架与 workflow 内容；元数据版本一致性测试。
+- 共 145 项测试（142 通过、3 项 Windows-only 跳过），`ruff check .` 通过，`tools/self_test.py` 通过；`init_project` 生成工程独立运行 145 项（142 通过、4 跳过：3 项 Windows-only + 1 项模板元数据校验）同样通过。
+- 按用户长期约定完成完整打包发布：更新版本号到 1.4.3，同步 GitHub/Gitee `main`，创建 `v1.4.3` tag 与 Release，并提供对应源码 zip。
+
 ## [1.4.2] - 2026-12-21
 
 按《win-auto-update 五次复查与全面优化建议》完成 P1/P2/P3 整改，并按要求同步打包发布源码版本（GitHub/Gitee tag + Release）。

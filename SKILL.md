@@ -27,9 +27,9 @@ description: 为 Windows Python/PyInstaller exe 接入无服务器自动在线�
 | `--branch` | 更新源默认分支（Gitee raw 清单使用） | `main` |
 | `--dist` | PyInstaller 产物目录/文件，默认 `dist/<app>` | `dist/YourApp` |
 | `--sign-key` | Ed25519 私钥路径，生成客户端公钥并用于发布签名 | `keys/update_private.key` |
-| `--config-prefix` | 可选通道前缀（如 beta）生成独立配置，不覆盖稳定通道 | `beta` |
+| `--config-prefix` | 可选通道前缀（如 beta）生成独立配置，不覆盖稳定通道；默认派生 `latest-<prefix>.json`、`release-<prefix>` 与 `STATE_CHANNEL` | `beta` |
 | `--no-tests` | 可选：不复制 tests/examples/self_test | - |
-| `--with-ci` | 可选：同时生成 `.github/workflows/ci.yml`、`pyproject.toml`、`SECURITY.md`、`README.md` 骨架 | - |
+| `--with-ci` | 可选：同时生成 `.github/workflows/ci.yml`、`.github/workflows/publish-release.yml`、`pyproject.toml`、`SECURITY.md`、`README.md` 骨架 | - |
 
 至少提供一个更新源；不确定时先问清“发到哪里：GitHub / Gitee / 其它静态地址”。下面的命令统一使用 `APP_NAME` / `REPO` 变量，按目标项目替换，不要把示例名写死到代码或配置模板里。
 
@@ -54,7 +54,7 @@ python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1
   --sign-key keys/update_private.key          # 需要 CI/工程骨架时追加 --with-ci
 ```
 
-生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`release/`、`__pycache__/`；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。
+生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量，含 `STATE_CHANNEL`）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`release/`、`dist/`、`*.spec`、`__pycache__/`（`--config-prefix` 时忽略实际 `release-<prefix>/`）；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。`--with-ci` 额外生成 `.github/workflows/publish-release.yml`，从 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复私钥并在结束时清理。
 `--sign-key` 存在时会自动读取私钥种子推导 `key_id` 和公钥并写入客户端配置；若私钥在目标目录外，配置只写相对路径 `keys/update_private.key`，发布时用环境变量 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。
 beta 通道用 `--config-prefix beta` 生成独立文件；GitHub `releases/latest` 不包含 prerelease，beta 优先用 Gitee/static 或独立清单地址。
 
@@ -81,9 +81,13 @@ updater = AutoUpdater(
     exe_name=cfg.EXE_NAME,
     manifest_urls=cfg.MANIFEST_URLS,
     trusted_keys=cfg.TRUSTED_KEYS,
+    channel=cfg.STATE_CHANNEL,           # 与发布通道一致，隔离工作目录与 state.json
     log=print,
 )
 result = updater.consume_update_result()  # 上次替换失败要提示用户
+# result["status"]: ok / backup_failed / rolled_back / rollback_failed / wait_timeout
+# rollback_failed 已持久化 install_halt：人工恢复安装目录后调用 updater.clear_install_halt() 才解除
+# check() 返回 None 时可用 updater.get_last_check_status() 区分 up_to_date/failed/rollback_blocked/backoff/throttled/install_not_effective
 updater.cleanup()
 with updater.session() as session:        # 统一持锁，防止分步之间被 cleanup 删中间产物
     if session.check():                   # 多源并发探测，取最高版本，不抛异常
@@ -115,7 +119,7 @@ python tools/publish_release.py --version 1.0.0 --notes "首个版本"
 产物在 `release/<source>/`：`<App>-<version>-<platform>.zip` 与已签名 `latest.json`。
 - GitHub 源：脚本创建/更新 `v<version>` Release，并替换上传 zip 与 manifest；`manifest_url` 为 `releases/latest/download/latest.json`。
 - Gitee 源：脚本创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；zip URL 用 `zip_url_base` 展开为绝对地址。若 Gitee 尚未自动创建 tag，先 `git tag v<version> && git push gitee v<version>`。
-- `--source github` / `--source gitee` 只发布单源；`--dry-run` 只构建不联网；正式发布前会抓取线上 manifest 做版本单调检查（线上更高默认拒绝，离线可显式 `--offline-check`）；发布后按源回读校验：GitHub 查 Release API 附件、Gitee 查 Contents API（避开 raw CDN 缓存），static 回读 `manifest_url`（`--no-verify` 可跳过）；同版本会自动重发（`--republish`），降级必须显式 `--allow-downgrade`；多源失败或全部被跳过会返回非零并汇总提示补发命令。
+- `--source github` / `--source gitee` 只发布单源；`--dry-run` 只构建不联网；所有选中源构建前统一预检（名称唯一/type/参数/out 冲突）；正式发布前抓取线上 manifest 做版本单调检查（GitHub 有 token 时枚举 Releases API 含 prerelease，无 token 404 会与公开 API 交叉确认；线上更高默认拒绝，离线可显式 `--offline-check`）；发布后按源回读校验：GitHub 查 Release API 附件（有 asset id 比对字节）、Gitee 查 Contents API 与 zip 附件大小，static 需加 `--verify-static` 才回读 `manifest_url`（`--no-verify` 可跳过）；同版本自动重发（`--republish`），降级必须显式 `--allow-downgrade`；多源失败或全部被跳过会返回非零并汇总提示补发命令。`--expires` 必须晚于 now+1h 且晚于 `published_at`；不传 `--notes` 保留已有说明，`--notes ""` 才清空；zip 成功但 manifest 上传失败会提示“需立即重试”。
 - CI 中缺某源 token 时用 `--skip-missing-tokens` 告警跳过（至少一个源完成发布才算成功）；`workflow` 示例先校验输入版本大于当前配置版本、再 `bump_version.py`，发布成功后才会创建/校验 tag，并显式触发 `mirror-gitee.yml`。
 
 发布后检查清单：
@@ -129,8 +133,9 @@ python tools/publish_release.py --version 1.0.0 --notes "首个版本"
 - 所有项目身份/路径/仓库/URL 写入 `autoupdate.json` 与 `autoupdate_config.py`，不要写死进 `updater/app_updater.py`。
 - 发版必须用 `bump_version.py` 同步配置与客户端版本；`publish_release.py` 会拒绝版本不一致（客户端也有循环自更新兜底）。
 - 开发态禁止安装替换：库内已检查 `sys.frozen` 与 staging 必须位于更新器工作目录内。
-- 降级与抗回滚：`bump_version.py` / `publish_release.py` 默认拒绝降级，线上版本更高也拒绝（`--allow-downgrade` 仅人工应急）；客户端默认拒绝版本或 `published_at` 回退的 manifest（`allow_rollback=True` 仅人工应急），`expires` 过期直接拒绝；出现 `rollback_failed` 结果会暂停新更新直到人工处理结果文件。
-- 模板升级会按 meta 选项（`include_tests`/`include_ci`）补齐新测试/脚手架；不要删改 `.autoupdate-template.json`，升级时本地改过的文件默认保留并报冲突。
+- 降级与抗回滚：`bump_version.py` / `publish_release.py` 默认拒绝降级，线上版本更高也拒绝（`--allow-downgrade` 仅人工应急）；客户端只按已安装并消费的 `installed_version` / `installed_published_at` 硬拒绝回退 manifest（`highest_seen_*` 仅提示；`allow_rollback=True` 人工应急且不降低水位，确认后可 `reset_rollback_state()`），`expires` 过期直接拒绝；`rollback_failed` 消费后会持久化 `install_halt` 并暂停新更新，必须人工恢复后调用 `clear_install_halt()`。
+- 模板升级会按 meta 选项（`include_tests`/`include_ci`）补齐新测试/脚手架；不要删改 `.autoupdate-template.json`，升级时本地改过的文件默认保留并报冲突。渠道名、应用名、manifest 文件名均不得使用 Windows 保留名（CON/NUL 等）或尾随 `.-`。
+- `keygen.py --force` 覆盖前会备份旧私钥（`.bak.<时间戳>`，0600）；`bump_version.py` 同步 `autoupdate.json`、客户端配置与 `pyproject.toml`，支持 `--dry-run/--check`，tag 创建失败会回滚文件；`make_release.py --fail-on-sensitive` 拒绝把疑似配置/密钥文件打进更新包。
 - `autoupdate.json` 可提交；`keys/`、`*.key`、真实 token 绝不提交。发布到外部用户前给 exe 做 Authenticode 签名，并通过 `exe_verifier` 校验。
 - 远程更新源只允许 HTTPS；`http`/本地路径需显式开启不安全选项且仅限本地测试。
 - Gitee 社区版单个附件 ≤ 100MB；超出请改用静态源/Release 分卷或 GitHub。
