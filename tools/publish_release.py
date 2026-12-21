@@ -25,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 _TOOLS = Path(__file__).resolve().parent
@@ -56,6 +58,29 @@ _RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 _RETRYABLE_METHODS = {"GET", "HEAD", "DELETE", "PUT"}
 
 
+def _parse_retry_after(value) -> float:
+    """解析 Retry-After：支持秒数与 HTTP-date；非法/过去时间返回 0。"""
+    if value is None:
+        return 0.0
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    try:
+        seconds = float(text)
+        return max(0.0, seconds)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt is None:
+            return 0.0
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return 0.0
+
+
 def _http_request(method: str, url: str, *, headers: dict | None = None,
                   data: bytes | None = None, timeout: int = 120,
                   retries: int | None = None) -> tuple[int, bytes]:
@@ -75,10 +100,7 @@ def _http_request(method: str, url: str, *, headers: dict | None = None,
                 status, body = resp.status, resp.read()
         except urllib.error.HTTPError as exc:
             status, body = exc.code, exc.read()
-            try:
-                retry_after = float(exc.headers.get("Retry-After") or 0)
-            except Exception:
-                retry_after = 0.0
+            retry_after = _parse_retry_after(exc.headers.get("Retry-After"))
         except Exception as exc:
             last_err = f"请求失败 {method} {redacted}: {exc}"
             if attempt < attempts - 1:
@@ -119,13 +141,11 @@ def _split_repo(repo: str, label: str) -> tuple[str, str]:
     return owner, name
 
 
-def _format_url_base(template: str | None, version: str, tag: str) -> str | None:
+def _format_url_base(template: str | None, version: str, tag: str,
+                     name: str = "App-0.0.0-win64.zip") -> str | None:
     if not template:
         return None
-    try:
-        return str(template).format(version=version, tag=tag)
-    except (KeyError, IndexError, ValueError) as exc:
-        raise SystemExit(f"zip_url_base 模板非法: {template!r}（可用 {version}/{tag} 占位）") from exc
+    return mr.validate_url_template(str(template), version, tag, name, "zip_url_base")
 
 
 def _validate_tag_prefix(value: str, label: str = "tag_prefix") -> str:
@@ -190,7 +210,7 @@ def _verify_manifest_url(url: str, manifest_path: Path, attempts: int = 5, delay
             status, body = _http_request(
                 "GET", req_url,
                 headers={"Cache-Control": "no-cache", "User-Agent": "win-auto-update-publisher"},
-                timeout=30,
+                timeout=30, retries=1,
             )
             if status == 200:
                 data = json.loads(body.decode("utf-8-sig"))
@@ -328,30 +348,61 @@ def _tag_version(text: str) -> str | None:
 
 
 def _github_online_versions(repo: str, token: str, manifest_name: str, timeout: int = 30) -> list[str]:
-    """通过 GitHub Releases API（带 token）枚举所有未删除 Release 的版本，含 prerelease。"""
+    """通过 GitHub Releases API（带 token）枚举与 manifest_name 对应的版本。
+
+    - 分页读取全部 Release（per_page=100）；
+    - 只纳入资产列表中存在同名 manifest 附件的 Release，找不到不回退 tag（源码 tag Release 不参与）；
+    - 稳定通道清单（latest.json）额外跳过 prerelease=True 或 tag 带 SemVer 预发布后缀的 Release，
+      避免 v1.5.0-beta.1 的 beta 发布拦截 stable 1.4.4；beta 通道清单（latest-beta.json）只看同名附件。
+    """
     owner, name = _split_repo(repo, "GitHub")
     base = f"{_GITHUB_API}/repos/{owner}/{name}"
     headers = _github_headers(token)
-    status, body = _http_request("GET", f"{base}/releases?per_page=100", headers=headers, timeout=timeout)
-    if status in (401, 403):
-        raise SystemExit(f"GitHub 线上版本检查失败：token 无权限（HTTP {status}），请检查 GITHUB_TOKEN repo 权限")
-    if status == 404:
-        raise SystemExit(
-            f"GitHub 线上版本检查失败：仓库 {repo} 不存在或 token 无权限访问（HTTP 404；私有仓库必须提供 GITHUB_TOKEN）"
+    releases: list = []
+    page = 1
+    while page <= 50:
+        status, body = _http_request(
+            "GET", f"{base}/releases?per_page=100&page={page}", headers=headers, timeout=timeout
         )
-    if status != 200:
-        raise SystemExit(f"GitHub 线上版本检查失败：查询 Releases 返回 HTTP {status}")
-    try:
-        releases = json.loads(body.decode("utf-8"))
-    except Exception as exc:
-        raise SystemExit(f"GitHub 线上版本检查失败：Releases 返回非 JSON ({exc})") from exc
-    if not isinstance(releases, list):
-        raise SystemExit("GitHub 线上版本检查失败：Releases 返回格式异常")
+        if status in (401, 403):
+            raise SystemExit(f"GitHub 线上版本检查失败：token 无权限（HTTP {status}），请检查 GITHUB_TOKEN repo 权限")
+        if status == 404:
+            raise SystemExit(
+                f"GitHub 线上版本检查失败：仓库 {repo} 不存在或 token 无权限访问"
+                "（HTTP 404；私有仓库必须提供 GITHUB_TOKEN）"
+            )
+        if status != 200:
+            raise SystemExit(f"GitHub 线上版本检查失败：查询 Releases 返回 HTTP {status}")
+        try:
+            chunk = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            raise SystemExit(f"GitHub 线上版本检查失败：Releases 返回非 JSON ({exc})") from exc
+        if not isinstance(chunk, list):
+            raise SystemExit("GitHub 线上版本检查失败：Releases 返回格式异常")
+        releases.extend(chunk)
+        if len(chunk) < 100:
+            break
+        page += 1
+    stable_manifest = mr.is_stable_channel_manifest(manifest_name)
     versions: list[str] = []
     for rel in releases:
         if not isinstance(rel, dict) or rel.get("draft"):
             continue
-        found_manifest = False
+        tag_name = str(rel.get("tag_name") or "")
+        if stable_manifest:
+            if rel.get("prerelease"):
+                continue
+            tv_tag = _tag_version(tag_name)
+            if tv_tag and "-" in tv_tag:
+                continue
+            tag_body = tag_name.strip()
+            if tag_body[:1] in ("v", "V"):
+                tag_body = tag_body[1:]
+            try:
+                if VERSION_RE_OK(tag_body) and mr.parse_version(tag_body)[3] == 0:
+                    continue
+            except Exception:
+                pass
         for asset in rel.get("assets") or []:
             if not isinstance(asset, dict) or str(asset.get("name") or "") != manifest_name:
                 continue
@@ -363,7 +414,7 @@ def _github_online_versions(repo: str, token: str, manifest_name: str, timeout: 
                 headers={**headers, "Accept": "application/octet-stream"}, timeout=timeout,
             )
             if st != 200:
-                raise SystemExit(f"GitHub 线上版本检查失败：读取 {rel.get('tag_name')} 的 {manifest_name} 返回 HTTP {st}")
+                raise SystemExit(f"GitHub 线上版本检查失败：读取 {tag_name} 的 {manifest_name} 返回 HTTP {st}")
             try:
                 data = json.loads(bd.decode("utf-8-sig"))
                 v = str(data.get("version") or "").strip()
@@ -372,14 +423,8 @@ def _github_online_versions(repo: str, token: str, manifest_name: str, timeout: 
             if not VERSION_RE_OK(v):
                 raise SystemExit(f"GitHub 线上 manifest version 不合法: {v!r}")
             versions.append(v)
-            found_manifest = True
             break
-        if not found_manifest:
-            tv = _tag_version(str(rel.get("tag_name") or ""))
-            if tv:
-                versions.append(tv)
     return versions
-
 
 def _fetch_online_version(source: dict, stype: str, branch: str, token: str | None,
                           timeout: int = 30) -> str | None:
@@ -484,6 +529,27 @@ def _github_headers(token: str) -> dict:
     }
 
 
+def _github_list_paginated(url: str, headers: dict, action: str, timeout: int = 60) -> list:
+    """分页读取 GitHub 列表接口（per_page=100），最多 50 页，避免大仓库只取第一页。"""
+    items: list = []
+    page = 1
+    while page <= 50:
+        sep = "&" if "?" in url else "?"
+        status, body = _http_request("GET", f"{url}{sep}per_page=100&page={page}", headers=headers, timeout=timeout)
+        _expect(status, body, action)
+        try:
+            chunk = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            raise SystemExit(f"{action} 返回非 JSON: {exc}") from exc
+        if not isinstance(chunk, list):
+            raise SystemExit(f"{action} 返回格式异常")
+        items.extend(chunk)
+        if len(chunk) < 100:
+            break
+        page += 1
+    return items
+
+
 def publish_github(repo: str, tag: str, version: str, notes: str, assets: list[Path], token: str,
                    target_commitish: str | None = None) -> None:
     owner, name = _split_repo(repo, "GitHub")
@@ -518,14 +584,9 @@ def publish_github(repo: str, tag: str, version: str, notes: str, assets: list[P
     _json_or_fail(*_http_request("PATCH", f"{base}/releases/{release_id}", headers=headers_json, data=payload),
                   f"GitHub 更新 Release {tag}")
 
-    status, body = _http_request("GET", f"{base}/releases/{release_id}/assets?per_page=100", headers=headers)
-    _expect(status, body, "GitHub 查询附件")
-    try:
-        existing_list = json.loads(body.decode("utf-8"))
-    except Exception:
-        existing_list = []
-    if not isinstance(existing_list, list):
-        existing_list = []
+    existing_list = _github_list_paginated(
+        f"{base}/releases/{release_id}/assets", headers, "GitHub 查询附件"
+    )
     by_name = {str(a.get("name")): a for a in existing_list if isinstance(a, dict) and a.get("id")}
 
     for asset in assets:
@@ -550,14 +611,32 @@ def publish_github(repo: str, tag: str, version: str, notes: str, assets: list[P
                 "POST", upload_url, headers={**headers, "Content-Type": ctype}, data=data
             ), f"GitHub 上传附件 {asset.name}")
         except BaseException as exc:
+            restore_err = ""
             if old_bytes is not None:
-                try:
-                    _http_request("POST", upload_url, headers={**headers, "Content-Type": ctype}, data=old_bytes)
-                except Exception:
-                    pass
+                for attempt in range(2):
+                    try:
+                        st, bd = _http_request(
+                            "POST", upload_url, headers={**headers, "Content-Type": ctype}, data=old_bytes
+                        )
+                        if 200 <= st < 300:
+                            restore_err = ""
+                            break
+                        restore_err = f"HTTP {st}"
+                    except Exception as rexc:
+                        restore_err = str(rexc)
+                    if attempt == 0:
+                        time.sleep(1.0)
+                    else:
+                        print(f"[error] GitHub 恢复旧附件 {asset.name} 失败（{restore_err}）；旧附件字节曾在内存中备份")
             if asset.suffix.lower() == ".json":
                 raise SystemExit(
                     f"GitHub 附件（zip）已上传/替换，但 manifest 上传失败，需立即重试同版本发布: {exc}"
+                    + (f"；旧 manifest 恢复失败：{restore_err}" if restore_err else "")
+                ) from exc
+            if restore_err:
+                raise SystemExit(
+                    f"GitHub 上传附件 {asset.name} 失败且旧附件恢复失败（{restore_err}），"
+                    f"Release 当前可能缺少/保留旧包，需立即重试同版本发布: {exc}"
                 ) from exc
             raise
         print(f"[publish] GitHub {repo} {tag}: {asset.name} ({len(data)} bytes)")
@@ -625,6 +704,23 @@ def _gitee_commit_manifest(repo: str, branch: str, rel_path: str, manifest_path:
     else:
         method = "POST"
     status, body = _gitee_req(method, repo, f"contents/{encoded}", token, form=form)
+    if method == "PUT" and status in (409, 422):
+        # 并发提交导致 sha 过期：重新 GET 最新 sha 后重试一次；若线上内容已与本地一致则幂等跳过
+        time.sleep(0.5)
+        st2, bd2, enc2 = _gitee_contents_get(repo, rel, token, {"ref": branch})
+        if st2 == 200:
+            try:
+                info2 = json.loads(bd2.decode("utf-8"))
+                if info2.get("content") and base64.b64decode(info2["content"]) == manifest_path.read_bytes():
+                    print(f"[publish] Gitee {repo} {branch}:{rel} 已被其他提交更新为相同内容，跳过")
+                    return
+                new_sha = info2.get("sha")
+                if new_sha:
+                    form["sha"] = new_sha
+                    encoded = enc2
+                    status, body = _gitee_req("PUT", repo, f"contents/{encoded}", token, form=form)
+            except Exception:
+                pass
     _json_or_fail(status, body, f"Gitee 提交 {rel} ({method})")
 
 
@@ -708,15 +804,28 @@ def publish_gitee(repo: str, branch: str, tag: str, version: str, notes: str,
             data=mp_data, headers={"Content-Type": ctype},
         )
         _json_or_fail(status, body, f"Gitee 上传附件 {zip_path.name}")
-    except BaseException:
+    except BaseException as exc:
         old_bytes = replaced_backups.get(zip_path.name)
+        restore_err = ""
         if old_bytes is not None:
             restore_data, restore_ctype = _multipart_file("file", zip_path.name, old_bytes)
-            try:
-                _gitee_req("POST", repo, f"releases/{release_id}/attach_files", token,
-                           data=restore_data, headers={"Content-Type": restore_ctype})
-            except Exception:
-                pass
+            for attempt in range(2):
+                try:
+                    rst, rbd = _gitee_req("POST", repo, f"releases/{release_id}/attach_files", token,
+                                          data=restore_data, headers={"Content-Type": restore_ctype})
+                    if 200 <= rst < 300:
+                        restore_err = ""
+                        break
+                    restore_err = f"HTTP {rst}"
+                except Exception as rexc:
+                    restore_err = str(rexc)
+                if attempt == 0:
+                    time.sleep(1.0)
+        if restore_err:
+            print(f"[error] Gitee 恢复旧附件 {zip_path.name} 失败（{restore_err}）；需立即重试同版本发布")
+            raise SystemExit(
+                f"Gitee 上传附件 {zip_path.name} 失败且旧附件恢复失败（{restore_err}），需立即重试同版本发布: {exc}"
+            ) from exc
         raise
     print(f"[publish] Gitee {repo} {tag}: {zip_path.name} ({len(data)} bytes)")
 
@@ -870,6 +979,9 @@ def main(argv: list | None = None) -> int:
     notes_explicit = args.notes if args.notes is not None else (cfg_notes if cfg_notes not in (None, "") else None)
     build_notes = notes_explicit if notes_explicit is not None else ""
     expires = args.expires or (cfg_release.get("expires") if isinstance(cfg_release.get("expires"), str) else None)
+    # 预检阶段先按 make_release 同一套规则校验时间参数与 --min-version，避免构建到一半才失败
+    expires, _ = mr.validate_release_time_args(expires, None)
+    min_version = mr.validate_min_version(args.min_version, version)
     base_out = _resolve_path(base, cfg_paths.get("out") or "release")
     assert base_out is not None
 
@@ -907,6 +1019,10 @@ def main(argv: list | None = None) -> int:
                 raise SystemExit(f"{sname}: --verify-static 需要 static 源配置 http(s) manifest_url")
         if stype == "github-release" and "-" in version and "/releases/latest/download/" in str(source.get("manifest_url") or ""):
             print(f"[warn] {sname}: GitHub releases/latest 不包含 prerelease，客户端将无法通过该地址发现 beta {version}")
+        raw_url_base = source.get("zip_url_base")
+        if raw_url_base is not None:
+            mr.validate_url_template(str(raw_url_base), version, tag,
+                                     f"{app_name}-{version}-{platform}.zip", f"{sname}.zip_url_base")
         out_dir = _resolve_path(base, source.get("out")) or (base_out / sname)
         assert out_dir is not None
         out_resolved = out_dir.resolve()
@@ -990,8 +1106,8 @@ def main(argv: list | None = None) -> int:
             build_args += ["--expires", expires]
         if sign_key:
             build_args += ["--sign-key", str(sign_key)]
-        if args.min_version:
-            build_args += ["--min-version", args.min_version]
+        if min_version:
+            build_args += ["--min-version", min_version]
         if args.mandatory:
             build_args.append("--mandatory")
         if args.force and not args.republish:
@@ -1017,7 +1133,8 @@ def main(argv: list | None = None) -> int:
         for pat in args.exclude:
             build_args += ["--exclude", pat]
 
-        url_base = _format_url_base(source.get("zip_url_base"), version, tag)
+        url_base = _format_url_base(source.get("zip_url_base"), version, tag,
+                                    f"{app_name}-{version}-{platform}.zip")
         if not url_base and stype == "gitee-release":
             url_base = f"https://gitee.com/{repo}/releases/download/{tag}"
         if url_base:

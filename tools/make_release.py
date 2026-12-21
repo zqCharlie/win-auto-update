@@ -62,6 +62,7 @@ from app_updater import (
     validate_exe_name,
     validate_manifest_name,
 )
+from app_updater import is_stable_channel_manifest as _is_stable_channel_manifest
 
 GITEE_MAX_FILE_BYTES = 100 * 1024 * 1024  # Gitee 社区版单附件 100MB
 MAX_MANIFEST_BYTES = _MAX_MANIFEST_BYTES
@@ -302,6 +303,85 @@ def _ensure_utf8_stdio() -> None:
                 pass
 
 
+def is_stable_channel_manifest(manifest_name: str) -> bool:
+    """发布端复用的通道判定：仅 latest.json 视为稳定通道清单。"""
+    return _is_stable_channel_manifest(manifest_name)
+
+
+_URL_TEMPLATE_FIELDS = {"version", "tag", "name"}
+
+
+def validate_url_template(template: str, version: str, tag: str, name: str, label: str = "zip_url_base") -> str:
+    """校验并渲染下载地址模板：仅允许 {version}/{tag}/{name} 占位符，http(s)、带 netloc、无 query/fragment。"""
+    import string
+    text = str(template or "").strip()
+    if not text:
+        raise SystemExit(f"{label} 不能为空")
+    try:
+        parsed_fields = list(string.Formatter().parse(text))
+    except ValueError as exc:
+        raise SystemExit(f"{label} 模板非法: {template!r}（{exc}）") from exc
+    for _literal, field_name, format_spec, conversion in parsed_fields:
+        if field_name is None:
+            continue
+        if field_name not in _URL_TEMPLATE_FIELDS:
+            raise SystemExit(
+                f"{label} 模板非法: {template!r}（不支持的占位符 {{{field_name}}}，仅允许 {{version}}/{{tag}}/{{name}}）"
+            )
+        if format_spec or conversion:
+            raise SystemExit(f"{label} 模板非法: {template!r}（占位符不允许格式说明/转换）")
+    try:
+        rendered = text.format(version=version, tag=tag, name=name)
+    except (KeyError, IndexError, ValueError) as exc:
+        raise SystemExit(f"{label} 模板非法: {template!r}（可用 {{version}}/{{tag}}/{{name}} 占位）") from exc
+    split = urllib.parse.urlsplit(rendered)
+    if split.scheme not in ("http", "https") or not split.netloc:
+        raise SystemExit(f"{label} 必须是带主机名的 http(s) 地址: {rendered!r}")
+    if split.query or split.fragment:
+        raise SystemExit(f"{label} 不能包含 query 或 fragment: {rendered!r}")
+    return rendered
+
+
+def normalize_utc_timestamp_arg(label: str, value: str) -> str:
+    """把带时区的 ISO8601 时间规范化为 UTC Z 字符串；拒绝无时区/非法格式。"""
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise SystemExit(f"非法的 {label}: {value!r}（需要带时区的 ISO8601，如 2026-01-01T00:00:00Z）") from exc
+    if dt.tzinfo is None:
+        raise SystemExit(f"非法的 {label}: {value!r}（必须带 UTC 时区）")
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def validate_release_time_args(expires: str | None, published_at: str | None = None, *,
+                               now: float | None = None) -> tuple[str | None, str | None]:
+    """校验 manifest 的 --expires / --published-at，返回规范化后的 (expires, published_at)。"""
+    norm_pub = normalize_utc_timestamp_arg("--published-at", published_at) if published_at else None
+    norm_exp = normalize_utc_timestamp_arg("--expires", expires) if expires else None
+    if norm_exp:
+        expires_ts = datetime.fromisoformat(norm_exp.replace("Z", "+00:00")).timestamp()
+        now_ts = time.time() if now is None else float(now)
+        if expires_ts <= now_ts + 3600:
+            raise SystemExit(f"--expires ({norm_exp}) 必须晚于当前时间至少 1 小时，否则客户端会直接拒绝该 manifest")
+        pub_ts = (datetime.fromisoformat(norm_pub.replace("Z", "+00:00")).timestamp()
+                  if norm_pub else now_ts)
+        if expires_ts <= pub_ts:
+            raise SystemExit(f"--expires ({norm_exp}) 必须晚于 --published-at")
+    return norm_exp, norm_pub
+
+
+def validate_min_version(min_version: str | None, version: str) -> str | None:
+    """校验 --min-version 的 SemVer 格式且不得高于发布版本。"""
+    if not min_version:
+        return None
+    normalized = _normalize_version(min_version, "--min-version")
+    if parse_version(normalized) > parse_version(version):
+        raise SystemExit(
+            f"--min-version ({normalized}) 不能高于 --version ({version})，否则语义矛盾"
+        )
+    return normalized
+
+
 def main(argv: list | None = None) -> int:
     _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="打包更新 zip 并生成（可签名）latest.json")
@@ -364,37 +444,13 @@ def main(argv: list | None = None) -> int:
             raise SystemExit(f"缺少 {flag}（可命令行传入，或写入 autoupdate.json）")
 
     args._version = _normalize_version(args.version)
-    args._published_at = None
-    for label, value in (("--published-at", args.published_at), ("--expires", args.expires)):
-        if value:
-            from datetime import datetime as _dt
-            try:
-                dt = _dt.fromisoformat(str(value).strip().replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise SystemExit(f"非法的 {label}: {value!r}（需要带时区的 ISO8601，如 2026-01-01T00:00:00Z）") from exc
-            if dt.tzinfo is None:
-                raise SystemExit(f"非法的 {label}: {value!r}（必须带 UTC 时区）")
-            norm = dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-            if label == "--published-at":
-                args._published_at = norm
-            else:
-                args.expires = norm
-    # --expires 必须晚于当前时间（至少 1 小时余量）且晚于 published_at，避免生成“出生即过期”的 manifest
-    if args.expires:
-        expires_dt = datetime.fromisoformat(args.expires.replace("Z", "+00:00"))
-        expires_ts = expires_dt.timestamp()
-        now_ts = time.time()
-        if expires_ts <= now_ts + 3600:
-            raise SystemExit(f"--expires ({args.expires}) 必须晚于当前时间至少 1 小时，否则客户端会直接拒绝该 manifest")
-        pub_ts = (datetime.fromisoformat(args._published_at.replace("Z", "+00:00")).timestamp()
-                  if args._published_at else now_ts)
-        if expires_ts <= pub_ts:
-            raise SystemExit(f"--expires ({args.expires}) 必须晚于 --published-at")
-    args._min_version = _normalize_version(args.min_version, "--min-version") if args.min_version else None
-    if args._min_version and parse_version(args._min_version) > parse_version(args._version):
-        raise SystemExit(
-            f"--min-version ({args._min_version}) 不能高于 --version ({args._version})，否则语义矛盾"
-        )
+    # 时间参数与 --min-version 使用共享校验函数（发布端预检复用同一实现，避免规则漂移）
+    args.expires, args._published_at = validate_release_time_args(args.expires, args.published_at)
+    args._min_version = validate_min_version(args.min_version, args._version)
+    # --url-base 与 zip_url_base 模板使用同一校验器，非法占位符/非 http(s)/带 query 一律拒绝
+    if args.url_base:
+        args.url_base = validate_url_template(args.url_base, args._version, f"v{args._version}",
+                                              f"{args.app}-{args._version}-{args.platform}.zip", "--url-base")
     app_name = _validate_name(args.app, _APP_RE, "--app")
     platform = _validate_name(args.platform, _PLATFORM_RE, "--platform")
     try:

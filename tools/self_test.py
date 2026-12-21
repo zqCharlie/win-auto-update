@@ -26,6 +26,7 @@ for p in (str(_ROOT / "updater"), str(_ROOT / "tools")):
 import app_updater
 import keygen
 import make_release
+import publish_release
 
 
 def _ensure_utf8_stdio() -> None:
@@ -86,10 +87,64 @@ def main() -> int:
             zip_path = updater.download(progress=lambda done, total: True)
             staging = updater.extract()
             assert (staging / "MyApp.exe").is_file(), "解压后缺少 exe"
+            # UpdateSession：同一持锁上下文内 check -> download -> extract，并验证实例锁可重入
+            session_updater = app_updater.AutoUpdater(
+                app_name="MyApp",
+                current_version="1.0.0",
+                exe_name="MyApp.exe",
+                manifest_urls=[f"http://127.0.0.1:{port}/latest.json"],
+                trusted_keys={kid: pub.hex()},
+                allow_insecure_http=True,
+                channel="stable",
+            )
+            with session_updater.session() as sess:
+                assert sess.check(force=True), "UpdateSession.check() 未发现新版本"
+                session_zip = sess.download()
+                session_staging = sess.extract()
+                assert session_zip.is_file() and (session_staging / "MyApp.exe").is_file()
+            print(f"[ok] UpdateSession passed: {session_zip.name} -> {session_staging}")
             print(f"[ok] self-test passed: {zip_path.name} -> {staging}")
         finally:
             server.shutdown()
             server.server_close()
+
+        # publish_release --dry-run：临时配置 + 临时产物目录，全程不联网验证预检与构建链路
+        pub_root = tmp / "publish-selftest"
+        pub_root.mkdir()
+        pub_cfg = {
+            "schema_version": 1,
+            "app": {"name": "MyApp", "exe": "MyApp.exe", "version": "1.2.0", "platform": "win64"},
+            "paths": {
+                "dist": str(dist),
+                "out": str(pub_root / "release"),
+                "sign_key": str(keys_dir / "update_private.key"),
+                "manifest_name": "latest.json",
+                "client_config": "autoupdate_config.py",
+            },
+            "release": {"notes": ""},
+            "sources": [
+                {"name": "github", "type": "github-release", "repo": "example/MyApp", "branch": "main",
+                 "tag_prefix": "v",
+                 "manifest_url": "https://github.com/example/MyApp/releases/latest/download/latest.json",
+                 "out": str(pub_root / "release" / "github")},
+                {"name": "gitee", "type": "gitee-release", "repo": "example/MyApp", "branch": "main",
+                 "tag_prefix": "v",
+                 "manifest_url": "https://gitee.com/example/MyApp/raw/main/update/latest.json",
+                 "zip_url_base": "https://gitee.com/example/MyApp/releases/download/{tag}",
+                 "manifest_path": "update/latest.json",
+                 "out": str(pub_root / "release" / "gitee")},
+            ],
+        }
+        cfg_path = pub_root / "autoupdate.json"
+        cfg_path.write_text(json.dumps(pub_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        rc = publish_release.main(["--config", str(cfg_path), "--version", "1.2.0", "--dry-run", "--offline-check"])
+        assert rc == 0, "publish_release --dry-run 失败"
+        for src_name in ("github", "gitee"):
+            src_out = pub_root / "release" / src_name
+            assert (src_out / "latest.json").is_file(), f"dry-run 缺少 {src_name} manifest"
+            assert (src_out / "MyApp-1.2.0-win64.zip").is_file(), f"dry-run 缺少 {src_name} zip"
+        print("[ok] publish_release --dry-run passed")
+    print("[ok] self-test passed")
     return 0
 
 

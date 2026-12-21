@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
+import uuid
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -32,10 +35,25 @@ _PYPROJECT_VERSION_RE = re.compile(r"^(version\s*=\s*)(['\"])([^'\"]+)\2", re.M)
 
 
 def _atomic_write(path: Path, text: str) -> None:
+    """同目录临时文件 + os.replace 原子写入；临时名含 pid/uuid，异常清理，避免并发互相覆盖。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(text, "utf-8")
-    tmp.replace(path)
+    tmp_name = f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent),
+                                         prefix=tmp_name, suffix="", delete=False) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _render_config_version(cfg_path: Path, data: dict, version: str) -> str:

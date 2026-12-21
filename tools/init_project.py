@@ -44,7 +44,6 @@ _APP_RE = APP_NAME_RE
 _PLATFORM_RE = PLATFORM_RE
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
-_MANIFEST_NAME_RE = re.compile(r"^[^\\/:*?\"<>|]+\.json$")
 _PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 
 _COPY_FILES = [
@@ -112,6 +111,15 @@ def _ensure_utf8_stdio() -> None:
 def _validate(value: str, regex: re.Pattern, label: str) -> str:
     text = str(value or "").strip()
     if not regex.match(text):
+        raise SystemExit(f"非法的 {label}: {value!r}")
+    return text
+
+
+def _validate_branch(value: str, label: str = "--branch") -> str:
+    """与 publish_release._validate_branch 一致：拒绝 ..、绝对路径与首尾斜杠。"""
+    text = str(value or "").strip()
+    if (not text or ".." in text or "//" in text or text.startswith("/") or text.endswith("/")
+            or not _BRANCH_RE.match(text)):
         raise SystemExit(f"非法的 {label}: {value!r}")
     return text
 
@@ -278,8 +286,8 @@ def _render_guide(app: str, exe: str, version: str, github_repo: str | None,
         ]
     lines += [
         "",
-        "也可以直接编辑 `autoupdate.json` 中的 `sources` 增加 OSS/COS/自建静态站点等源；",
-        "`type=\"static\"` 的源只生成 `zip + latest.json`，上传步骤由你自行完成。",
+        f"也可以直接编辑 `{config_name}` 中的 `sources` 增加 OSS/COS/自建静态站点等源；",
+        f"`type=\"static\"` 的源只生成 `zip + {manifest_name}`，上传步骤由你自行完成。",
         "",
     ]
     return "\n".join(lines)
@@ -292,7 +300,9 @@ def _paths_equal(a: bytes, b: Path) -> bool:
         return False
 
 
-def _render_scaffold(app: str, config_name: str, version: str = "0.1.0") -> dict[str, str]:
+def _render_scaffold(app: str, config_name: str, version: str = "0.1.0",
+                     client_name: str = "autoupdate_config.py",
+                     guide_name: str = "AUTOUPDATE.md") -> dict[str, str]:
     """--with-ci 生成的可运行工程骨架（CI / 发布 workflow / pyproject / SECURITY / README）。"""
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", app).lower() or "app"
     ci = """name: CI
@@ -313,18 +323,18 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install tools
-        run: python -m pip install --upgrade pip ruff
+        run: python -m pip install --upgrade pip ruff coverage
       - name: Ruff
         run: ruff check .
-      - name: Tests
-        run: python -c "import pathlib,subprocess,sys; d=pathlib.Path('tests'); subprocess.run([sys.executable,'-m','unittest','discover','-s','tests'],check=True) if d.is_dir() else None"
+      - name: Tests with coverage
+        run: python -c "import pathlib,subprocess,sys; d=pathlib.Path('tests'); (subprocess.run([sys.executable,'-m','coverage','run','--source=updater,tools','-m','unittest','discover','-s','tests'],check=True), subprocess.run([sys.executable,'-m','coverage','report','--omit=tools/self_test.py','--fail-under=80'],check=True)) if d.is_dir() else None"
       - name: Self test
         run: python -c "import pathlib,subprocess,sys; p=pathlib.Path('tools/self_test.py'); subprocess.run([sys.executable,str(p)],check=True) if p.is_file() else None"
 """
@@ -336,23 +346,27 @@ requires-python = ">=3.10"
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+per-file-ignores = {{ "tests/*.py" = ["E402"], "tools/*.py" = ["E402"] }}
 """
     security = f"""# 安全说明
 
 `{app}` 使用 `win-auto-update` 生成的 Ed25519 签名在线更新链路。
 
-- 客户端只信任 `autoupdate_config.py` 中 `TRUSTED_KEYS` 登记的公钥；
+- 客户端只信任 `{client_name}` 中 `TRUSTED_KEYS` 登记的公钥；
 - 私钥不要提交到仓库，发布时通过 `paths.sign_key` 或 `AUTOUPDATE_SIGN_KEY` 提供；CI 中放 GitHub Secret `UPDATE_SIGN_KEY`；
 - 密钥轮换：先在新版本内置新旧两把公钥 -> 切换签名私钥 -> 下个版本移除旧公钥；
-- 发布配置见 `{config_name}`；更新协议、抗回滚与回滚失败暂停说明见项目 `AUTOUPDATE.md`。
+- 发布配置见 `{config_name}`；客户端配置见 `{client_name}`；更新协议、抗回滚与回滚失败暂停说明见项目 `{guide_name}`。
 """
     readme = f"""# {app}
 
 由 `win-auto-update` 模板初始化的自动更新接入工程。
 
-- 配置：`{config_name}`、`autoupdate_config.py`
+- 配置：`{config_name}`、`{client_name}`
 - 发布：`python tools/bump_version.py <version> --config {config_name}`，再运行 `tools/publish_release.py`
-- 接入说明：`AUTOUPDATE.md`
+- 接入说明：`{guide_name}`
 """
     out = {
         ".github/workflows/ci.yml": ci,
@@ -362,7 +376,12 @@ target-version = "py310"
     }
     wf = _ROOT / "examples" / "workflows" / "publish-release.yml"
     if wf.is_file():
-        out[".github/workflows/publish-release.yml"] = wf.read_text("utf-8")
+        text = wf.read_text("utf-8")
+        # 模板默认使用稳定通道文件名；按实际 config/client/guide 精确替换，支持 --config-prefix 多通道
+        text = text.replace("autoupdate_config.py", client_name)
+        text = text.replace("autoupdate.json", config_name)
+        text = text.replace("AUTOUPDATE.md", guide_name)
+        out[".github/workflows/publish-release.yml"] = text
     return out
 
 
@@ -386,13 +405,27 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
     app = str(meta.get("app") or "")
     config_name = str(meta.get("config_name") or "autoupdate.json")
     app_version = "0.1.0"
+    client_name = str(meta.get("client_name") or "")
+    guide_name = str(meta.get("guide_name") or "")
     try:
         cfg = json.loads((target / config_name).read_text("utf-8"))
         app = app or str((cfg.get("app") or {}).get("name") or "")
         app_version = str((cfg.get("app") or {}).get("version") or app_version)
+        cfg_paths = cfg.get("paths") if isinstance(cfg.get("paths"), dict) else {}
+        client_name = client_name or str(cfg_paths.get("client_config") or "")
     except Exception:
         app = app or "App"
-    scaffold = _render_scaffold(app, config_name, app_version) if include_ci else {}
+    if not client_name:
+        if config_name.startswith("autoupdate-") and config_name.endswith(".json"):
+            client_name = "autoupdate_config_" + config_name[len("autoupdate-"):-len(".json")].replace("-", "_") + ".py"
+        else:
+            client_name = "autoupdate_config.py"
+    if not guide_name:
+        if config_name.startswith("autoupdate-") and config_name.endswith(".json"):
+            guide_name = "AUTOUPDATE_" + config_name[len("autoupdate-"):-len(".json")].replace("-", "_").upper() + ".md"
+        else:
+            guide_name = "AUTOUPDATE.md"
+    scaffold = _render_scaffold(app, config_name, app_version, client_name, guide_name) if include_ci else {}
 
     def source_bytes(rel: str) -> bytes:
         if rel in scaffold:
@@ -428,6 +461,9 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
         elif force:
             # --force 在 --upgrade 下只表示“允许继续”，不覆盖本地修改
             kept = list(conflicts)
+        elif print_only:
+            # --print-only 只打印完整计划（将更新 / 将保留的冲突），exit 0 且不写任何文件
+            kept = list(conflicts)
         else:
             listed = "\n".join(f"  - {r}（本地已修改）" for r in conflicts)
             raise SystemExit(
@@ -441,6 +477,13 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
         f"[upgrade] update={to_update} unchanged={unchanged} "
         f"conflicts_kept={kept} conflicts_overwritten={overwritten}"
     )
+    if print_only:
+        if to_update:
+            print("[upgrade] 将更新: " + ", ".join(to_update))
+        if kept:
+            print("[upgrade] 将保留本地修改（冲突）: " + ", ".join(kept))
+        if overwritten:
+            print("[upgrade] 将覆盖本地修改: " + ", ".join(overwritten))
     if str(meta.get("template_version", "?")) != TEMPLATE_VERSION:
         print(f"[warn] 模板版本变化 {meta.get('template_version', '?')} -> {TEMPLATE_VERSION}，建议查看 CHANGELOG.md")
     all_template = set(_copy_plan(True)) | set(_render_scaffold("App", "autoupdate.json"))
@@ -462,6 +505,8 @@ def _upgrade_target(target: Path, *, force: bool, overwrite_local: bool = False,
         "template_version": TEMPLATE_VERSION,
         "app": app,
         "config_name": config_name,
+        "client_name": client_name,
+        "guide_name": guide_name,
         "options": {"include_tests": include_tests, "include_ci": include_ci},
         "files": new_files,
     }
@@ -520,7 +565,7 @@ def main(argv: list | None = None) -> int:
     if not VERSION_RE.match(version):
         raise SystemExit(f"非法的 --version: {args.version!r}")
     platform = _validate(args.platform, _PLATFORM_RE, "--platform")
-    branch = _validate(args.branch, _BRANCH_RE, "--branch")
+    branch = _validate_branch(args.branch, "--branch")
     github_repo = _validate(args.github_repo, _REPO_RE, "--github-repo") if args.github_repo else None
     gitee_repo = _validate(args.gitee_repo, _REPO_RE, "--gitee-repo") if args.gitee_repo else None
     if not github_repo and not gitee_repo:
@@ -572,7 +617,7 @@ def main(argv: list | None = None) -> int:
                                  config_name, client_name).encode("utf-8"),
     }
     if args.with_ci:
-        for rel, text in _render_scaffold(app, config_name, version).items():
+        for rel, text in _render_scaffold(app, config_name, version, client_name, guide_name).items():
             generated[rel] = text.encode("utf-8")
 
     copies: list[tuple[Path, Path]] = []
@@ -608,7 +653,7 @@ def main(argv: list | None = None) -> int:
     meta_path = target / ".autoupdate-template.json"
     meta_files = {rel: _sha256_bytes((_ROOT / rel).read_bytes()) for rel in _copy_plan(not args.no_tests)}
     if args.with_ci:
-        scaffold_rels = set(_render_scaffold(app, config_name, version))
+        scaffold_rels = set(_render_scaffold(app, config_name, version, client_name, guide_name))
         meta_files.update({rel: _sha256_bytes(data) for rel, data in generated.items()
                            if rel in scaffold_rels})
     meta = {
@@ -616,6 +661,8 @@ def main(argv: list | None = None) -> int:
         "template_version": TEMPLATE_VERSION,
         "app": app,
         "config_name": config_name,
+        "client_name": client_name,
+        "guide_name": guide_name,
         "options": {"include_tests": not args.no_tests, "include_ci": bool(args.with_ci)},
         "files": meta_files,
     }
