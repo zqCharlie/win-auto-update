@@ -500,31 +500,37 @@ class LockAndCleanupTests(UpdaterTestBase):
         self.assertIn(r'robocopy "%STAGING%" "%APPDIR%" /E /PURGE /IS', text)
         self.assertIn(":backup_failed", text)
         self.assertIn(":rollback", text)
-        self.assertIn("status=rolled_back", text)
-        self.assertIn("status=rollback_failed", text)
+        self.assertIn('set "STATUS=rolled_back"', text)
+        self.assertIn('set "STATUS=rollback_failed"', text)
         self.assertIn('if %RC% LSS 8 if exist "%APPDIR%\\%EXENAME%" goto ok', text)
-        # 回滚分支只允许从回滚后的安装目录启动旧版，绝不能启动 staging 里的新版
-        start = text.index(":rollback")
-        end = text.index(":end", start)
-        rollback_block = text[start:end]
-        self.assertNotIn("STAGING", rollback_block)
-        self.assertIn('start "" "%APPDIR%\\%EXENAME%"', rollback_block)
-        # 成功分支才写 status=ok 并启动
+        # 结果行不放在括号块内，且 backup/log 加双引号避免 & ( ) 被 cmd 解释
+        self.assertIn('if defined SHOWBACKUP >> "%RESULT%" echo backup="%BACKUP%"', text)
+        self.assertIn('if defined SHOWLOG >> "%RESULT%" echo log="%LOG%"', text)
+        self.assertNotIn("(echo", text)
+        # 仅 ok / backup_failed / rolled_back 分支可启动 exe；rollback_failed 不匹配任何启动条件
+        start_i = text.index(":write_result")
+        end_i = text.index(":end", start_i)
+        wr = text[start_i:end_i]
+        self.assertIn('if /i "%STATUS%"=="ok" if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\\%EXENAME%"', wr)
+        self.assertNotIn('"rollback_failed" if', wr)
+        # 成功分支才写 ok 并启动
         ok_block = text[text.index(":ok"):text.index(":backup_failed")]
-        self.assertIn("status=ok", ok_block)
-        self.assertIn("start ", ok_block)
+        self.assertIn('set "STATUS=ok"', ok_block)
         # % 转义
         self.assertIn("100%%", text)
         # 失败结果文件与日志保留，不会只在失败时删脚本前静默
         self.assertIn('set "RESULT=', text)
         self.assertIn('set "LOG=', text)
+        self.assertIn('set "APPLOCK=', text)
+        self.assertIn('> "%APPLOCK%" echo %PID%', text)
+        self.assertIn('del "%APPLOCK%"', text)
         # 真实 1 秒/轮等待，且超时安全中止、不触碰安装目录
         self.assertIn("if %TRIES% GEQ 60 goto wait_timeout", text)
         self.assertIn("ping -n 2 127.0.0.1 >nul", text)
         wait_block = text[text.index(":wait\r\n"):text.index(":backup\r\n")]
         self.assertNotIn("robocopy", wait_block)
         timeout_block = text[text.index(":wait_timeout\r\n"):text.index(":rollback\r\n")]
-        self.assertIn("status=wait_timeout", timeout_block)
+        self.assertIn('set "STATUS=wait_timeout"', timeout_block)
         self.assertNotIn("robocopy", timeout_block)
         self.assertNotIn('start ""', timeout_block)
 
@@ -846,32 +852,47 @@ class FiveReviewHardeningTests(UpdaterTestBase):
         self.assertIsNone(u2.check(force=True))
         self.assertTrue(any("published_at" in line and "UTC" in line for line in self.logs), self.logs)
 
-    def test_anti_rollback_version_and_published_at_watermarks(self):
+    def test_anti_rollback_watermark_only_blocks_against_installed_baseline(self):
         self.write_manifest(self.build_release(version="1.2.0", published_at="2026-12-10T00:00:00Z")[0])
         u = self.make_updater()
         self.assertIsNotNone(u.check(force=True))
-
-        # 版本回退：同通道收到低于已见最高版本的 manifest 时拒绝
+        # 只是“见过”1.2.0、并未成功安装：之后收到 1.1.0 不应被永久拒绝
         self.write_manifest(self.build_release(version="1.1.0", published_at="2026-12-11T00:00:00Z")[0])
-        self.logs.clear()
         u2 = self.make_updater()
-        self.assertIsNone(u2.check(force=True))
-        self.assertTrue(any("拒绝疑似回滚" in line for line in self.logs), self.logs)
-
-        # published_at 回退：版本更高但发布时间早于已见最高，同样拒绝
-        self.write_manifest(self.build_release(version="1.3.0", published_at="2026-11-01T00:00:00Z")[0])
-        self.logs.clear()
-        self.assertIsNone(u2.check(force=True))
-        self.assertTrue(any("published_at 回退" in line for line in self.logs), self.logs)
-
-        # 人工应急 allow_rollback=True 放行旧 manifest，但不降低已记录水位
-        self.write_manifest(self.build_release(version="1.1.0", published_at="2026-12-11T00:00:00Z")[0])
-        u3 = self.make_updater(allow_rollback=True)
-        got = u3.check(force=True)
+        got = u2.check(force=True)
         self.assertIsNotNone(got)
         self.assertEqual(got["version"], "1.1.0")
-        state = json.loads(u3.state_file.read_text("utf-8"))
-        self.assertEqual(state["highest_seen_version"], "1.2.0")
+        # published_at 早于曾见过的最高发布时间：仅提示，不按 highest_seen 硬拒绝
+        self.write_manifest(self.build_release(version="1.3.0", published_at="2026-11-01T00:00:00Z")[0])
+        self.logs.clear()
+        got = u2.check(force=True)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["version"], "1.3.0")
+        self.assertTrue(any("仅提示不阻断" in line for line in self.logs), self.logs)
+
+        # 硬基线 = 上次成功安装并消费的 installed_version / installed_published_at
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u3 = self.make_updater()
+        self.assertIsNotNone(u3.check(force=True))
+        u3.work_dir.mkdir(parents=True, exist_ok=True)
+        u3.result_file.write_text("status=ok\nfrom=1.0.0\nto=2.0.0\n", "utf-8")
+        self.assertTrue(u3.consume_update_result()["ok"])
+        self.write_manifest(self.build_release(version="1.5.0", published_at="2026-12-21T00:00:00Z")[0])
+        self.logs.clear()
+        self.assertIsNone(u3.check(force=True))
+        self.assertTrue(any("拒绝疑似回滚" in line and "installed_version" in line for line in self.logs), self.logs)
+        self.assertEqual(u3.get_last_check_status()["status"], "rollback_blocked")
+        # allow_rollback 应急放行，但不降低已安装水位
+        u4 = self.make_updater(allow_rollback=True)
+        got = u4.check(force=True)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["version"], "1.5.0")
+        state = json.loads(u4.state_file.read_text("utf-8"))
+        self.assertEqual(state["installed_version"], "2.0.0")
+        # 人工 reset_rollback_state 后才能恢复
+        removed = u3.reset_rollback_state()
+        self.assertEqual(removed.get("installed_version"), "2.0.0")
+        self.assertIsNotNone(u3.check(force=True))
 
     def test_backoff_log_emitted_once_per_window(self):
         self.write_manifest(self.build_release()[0])
@@ -943,17 +964,15 @@ class FiveReviewHardeningTests(UpdaterTestBase):
         data = bat.read_text(encoding="utf-8", errors="replace")
         self.assertNotIn('rmdir /s /q "%BACKUP%"', data)
         self.assertIn('if exist "%BACKUP%" goto backup_failed', data)
-        self.assertIn("backup=%BACKUP%", data)
-        self.assertIn("log=%LOG%", data)
+        self.assertIn('echo backup="%BACKUP%"', data)
+        self.assertIn('echo log="%LOG%"', data)
         self.assertRegex(data, r"apply_update_\d+_\d+_[0-9a-f]{8}\.log")
+        self.assertRegex(data, r"apply_update_\d+_\d+_[0-9a-f]{8}\.lock")
         self.assertIn("1.0.0-", data)
-        # rollback_failed 分支不得自动启动 exe
-        seg = data[data.index("if %RRC% GEQ 8"):data.index(":end")]
-        seg_lines = seg.splitlines()
-        rb_idx = next(i for i, line in enumerate(seg_lines) if "status=rollback_failed" in line)
-        start_lines = [line for line in seg_lines[rb_idx + 1:] if 'start ""' in line]
-        self.assertTrue(start_lines)
-        self.assertTrue(all("if %RRC% LSS 8" in line for line in start_lines), start_lines)
+        # rollback_failed 分支没有任何自动启动 exe 的条件
+        wr = data[data.index(":write_result"):data.index(":end")]
+        self.assertNotIn('"rollback_failed" if', wr)
+        self.assertEqual(wr.count('start "" "%APPDIR%'), 3)
 
     def test_cleanup_rotates_old_logs_and_keeps_latest_ten(self):
         self.write_manifest(self.build_release()[0])
@@ -980,6 +999,217 @@ class FiveReviewHardeningTests(UpdaterTestBase):
         self.assertIn("apply_update_11.log", remaining)
         self.assertNotIn("apply_update_00.log", remaining)
         self.assertNotIn("apply_update_01.log", remaining)
+
+
+class SixReviewHardeningTests(UpdaterTestBase):
+    def test_manifest_name_and_app_name_validation_rejects_reserved_and_trailing(self):
+        for bad in ("CON", "con", "NUL", "MyApp.", "MyApp-", "My App", "a" * 65):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                AutoUpdater(bad, "1.0.0", manifest_urls=[str(self.src / "latest.json")], allow_local_sources=True)
+        for bad_channel in ("bad channel", "CON", "beta.", "beta-", ""):
+            with self.subTest(bad_channel=bad_channel), self.assertRaises(ValueError):
+                AutoUpdater("MyApp", "1.0.0", manifest_urls=[str(self.src / "latest.json")],
+                            allow_local_sources=True, trusted_keys={KID: PUB.hex()}, channel=bad_channel)
+        for bad in ("CON.json", "nul.json", "latest .json", " latest.json", "../latest.json",
+                    "a/b.json", "latest.txt", "", "COM1.json"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                au.validate_manifest_name(bad)
+        self.assertEqual(au.validate_manifest_name("latest-beta.json"), "latest-beta.json")
+        self.assertTrue(au.APP_NAME_RE.match("NotesApp"))
+        self.assertIsNone(au.APP_NAME_RE.match("CON"))
+        self.assertIsNone(au.APP_NAME_RE.match("MyApp."))
+        # 客户端 manifest.exe 也使用统一校验，拒绝 Windows 保留名
+        self.write_manifest(self.build_release(exe="CON.exe")[0])
+        u = self.make_updater()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("exe" in line for line in self.logs), self.logs)
+
+    def test_channel_isolates_work_dir_state_and_watermarks(self):
+        self.write_manifest(self.build_release(version="2.0.0")[0])
+        stable = self.make_updater()
+        beta = self.make_updater(channel="beta")
+        self.assertNotEqual(stable.work_dir, beta.work_dir)
+        self.assertEqual(stable.work_dir.name, "MyApp")
+        self.assertEqual(beta.work_dir.name, "MyApp-beta")
+        self.assertIsNotNone(stable.check(force=True))
+        stable.work_dir.mkdir(parents=True, exist_ok=True)
+        stable.result_file.write_text("status=ok\nfrom=1.0.0\nto=2.0.0\n", "utf-8")
+        stable.consume_update_result()
+        self.assertEqual(json.loads(stable.state_file.read_text("utf-8"))["installed_version"], "2.0.0")
+        # beta 通道不受 stable 已安装水位影响，仍能正常看到 2.0.0
+        self.assertIsNotNone(beta.check(force=True))
+        self.assertFalse(beta.state_file.exists() and "installed_version" in beta.state_file.read_text("utf-8"))
+        self.assertFalse(beta.state_file.exists() and "installed_version" in beta.state_file.read_text("utf-8"))
+        beta_state = json.loads(beta.state_file.read_text("utf-8"))
+        self.assertEqual(beta_state["channel"], "beta")
+        self.assertNotIn("installed_version", beta_state)
+
+    def test_rollback_failed_persists_halt_until_clear(self):
+        self.write_manifest(self.build_release(version="2.0.0")[0])
+        u = self.make_updater()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old")
+        staging = u.work_dir / "staging"
+        staging.mkdir(parents=True)
+        (staging / "MyApp.exe").write_bytes(b"new")
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.result_file.write_text(
+            "status=rollback_failed\nfrom=1.0.0\nto=1.5.0\nrc=8\nrollback_rc=16\nbackup=\"X\"\nlog=\"Y\"\n", "utf-8")
+        res = u.consume_update_result()
+        self.assertFalse(res["ok"])
+        self.assertFalse(u.result_file.exists())
+        state = json.loads(u.state_file.read_text("utf-8"))
+        self.assertEqual(state["install_halt"]["status"], "rollback_failed")
+        u._manifest = {"version": "2.0.0"}
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+            popen.assert_not_called()
+        self.assertIn("clear_install_halt", str(cm.exception))
+        self.assertIsNone(u._instance_lock)
+        self.assertTrue(u.clear_install_halt())
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+            popen.assert_called_once()
+
+    def test_consume_ok_advances_installed_watermarks_and_published_at_guard(self):
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        backup_one = u.backup_dir / "1.0.0-weird&(1)"
+        backup_one.mkdir(parents=True)
+        (backup_one / "old.txt").write_text("old", "utf-8")
+        other_backup = u.backup_dir / "keep-me"
+        other_backup.mkdir(parents=True)
+        u.state_file.write_text(json.dumps({"pending_install": {"published_at": "2026-12-20T00:00:00Z"}}), "utf-8")
+        u.result_file.write_text(
+            f'status=ok\nfrom=1.0.0\nto=2.0.0\nbackup="{backup_one}"\nlog="C:\\\\tmp\\\\a&b.log"\n', "utf-8")
+        res = u.consume_update_result()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["backup"], str(backup_one))
+        self.assertFalse(backup_one.exists())
+        self.assertTrue(other_backup.exists())
+        state = json.loads(u.state_file.read_text("utf-8"))
+        self.assertEqual(state["installed_version"], "2.0.0")
+        self.assertEqual(state["installed_published_at"], au._parse_utc_timestamp("2026-12-20T00:00:00Z", "t"))
+        self.assertNotIn("pending_install", state)
+        # 更高版本但 published_at 早于已安装发布时间：硬拒绝
+        self.write_manifest(self.build_release(version="2.1.0", published_at="2026-12-01T00:00:00Z")[0])
+        self.logs.clear()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("published_at 回退" in line for line in self.logs), self.logs)
+
+    def test_download_revalidates_version_expiry_and_size_cap(self):
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        u = self.make_updater()
+        self.assertIsNotNone(u.check(force=True))
+        # 过期
+        u._manifest["expires"] = "2000-01-01T00:00:00Z"
+        with self.assertRaises(UpdateError) as cm:
+            u.download()
+        self.assertIn("已过期", str(cm.exception))
+        # 低于当前版本
+        u._manifest.pop("expires", None)
+        u._manifest["version"] = "0.9.0"
+        with self.assertRaises(UpdateError) as cm:
+            u.download()
+        self.assertIn("不高于当前版本", str(cm.exception))
+        self.assertFalse(u.download.__self__._instance_lock)
+        # 下载大小上限（manifest.size）
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        small = self.make_updater(max_download_size=16)
+        self.assertIsNotNone(small.check(force=True))
+        with self.assertRaises(UpdateError) as cm:
+            small.download()
+        self.assertIn("超过下载大小上限", str(cm.exception))
+        # manifest 缺少 size 时仍按 max_download_size 硬上限拦截
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        nosize = self.make_updater(max_download_size=16)
+        m = nosize.check(force=True)
+        m.pop("size")
+        with self.assertRaises(UpdateError) as cm:
+            nosize.download()
+        self.assertIn("超过", str(cm.exception))
+
+    def test_extract_rejects_nfc_duplicate_and_overlong_path(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        p = make_zip(self.tmp / "nfc.zip", {"MyApp.exe": b"MZ", "caf\u00e9.txt": b"a", "cafe\u0301.txt": b"b"})
+        u._zip_path = p
+        with self.assertRaises(UpdateError) as cm:
+            u.extract()
+        self.assertIn("重复", str(cm.exception))
+        long_name = "a" * 250 + "/x.txt"
+        p2 = make_zip(self.tmp / "long.zip", {"MyApp.exe": b"MZ", long_name: b"x"})
+        u._zip_path = p2
+        with self.assertRaises(UpdateError) as cm:
+            u.extract()
+        self.assertIn("过长", str(cm.exception))
+
+    def test_update_session_reuses_lock_for_public_methods_and_keeps_after_install(self):
+        self.write_manifest(self.build_release(version="2.0.0")[0])
+        u = self.make_updater()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old")
+        with u.session() as session:
+            self.assertIsNotNone(session.check())
+            downloaded = u.download()          # 应复用 session 持有的实例锁，不能自锁失败
+            self.assertTrue(downloaded.is_file())
+            staging = u.extract()
+            self.assertTrue((staging / "MyApp.exe").is_file())
+            with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(au.subprocess, "Popen"):
+                session.install(staging)
+        # install 成功后退出 with 仍保持实例锁，避免主程序退出前被其他实例 cleanup 删除 staging
+        self.assertIsNotNone(u._instance_lock)
+
+    def test_cleanup_skips_while_active_apply_lock_then_cleans_old(self):
+        self.write_manifest(self.build_release()[0])
+        u = self.make_updater()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        staging_file = u.work_dir / "staging" / "MyApp.exe"
+        staging_file.parent.mkdir(parents=True, exist_ok=True)
+        staging_file.write_bytes(b"staged")
+        part = u.work_dir / "download" / "a.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"part")
+        lock = u.work_dir / "apply_update_123.lock"
+        lock.write_text("123", "utf-8")
+        u.cleanup()
+        self.assertTrue(staging_file.exists())
+        self.assertTrue(part.exists())
+        self.assertTrue(lock.exists())
+        old = time.time() - 48 * 3600
+        os.utime(lock, (old, old))
+        u.cleanup()
+        self.assertFalse(staging_file.exists())
+        self.assertFalse(part.exists())
+        self.assertFalse(lock.exists())
+
+    def test_last_check_status_distinguishes_outcomes(self):
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        u = self.make_updater()
+        self.assertIsNotNone(u.check(force=True))
+        self.assertEqual(u.get_last_check_status()["status"], "update")
+        u.current_version = "1.2.0"
+        u._version_tuple = au.parse_version("1.2.0")
+        self.assertIsNone(u.check(force=True))
+        self.assertEqual(u.get_last_check_status()["status"], "up_to_date")
+        bad = self.make_updater(manifest_path=self.src / "missing.json")
+        self.assertIsNone(bad.check(force=True))
+        self.assertEqual(bad.get_last_check_status()["status"], "failed")
+        # 陈旧 manifest 不得残留：前一次成功后再失败，download 必须要求重新 check
+        ok = self.make_updater()
+        self.assertIsNotNone(ok.check(force=True))
+        ok.manifest_urls = [str(self.src / "missing.json")]
+        self.assertIsNone(ok.check(force=True))
+        self.assertIsNone(ok._manifest)
+        with self.assertRaises(UpdateError):
+            ok.download()
 
 
 if __name__ == "__main__":

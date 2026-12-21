@@ -300,5 +300,113 @@ class MakeReleaseTests(unittest.TestCase):
                     "--exe", bad, "--out", str(self.out),
                 ])
 
+
+class SixReviewReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="release-six-")
+        self.tmp = Path(self._tmp.name)
+        self._old_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.dist = self.tmp / "dist"
+        self.dist.mkdir()
+        (self.dist / "MyApp.exe").write_bytes(b"MZ" + b"\x00" * 100)
+        self.out = self.tmp / "release"
+        self.keyfile = self.tmp / "keys" / "update_private.key"
+        with contextlib.redirect_stdout(io.StringIO()):
+            keygen.main(["--out", str(self.keyfile)])
+
+    def tearDown(self):
+        os.chdir(self._old_cwd)
+        self._tmp.cleanup()
+
+    def run_release(self, *extra, expect_fail=False):
+        argv = ["--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist), "--out", str(self.out), *extra]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = make_release.main(argv)
+        except SystemExit as exc:
+            if not expect_fail:
+                raise
+            return None, str(exc), buf.getvalue()
+        if expect_fail:
+            self.fail(f"预期失败但成功: {buf.getvalue()}")
+        return rc, "", buf.getvalue()
+
+    def test_manifest_name_shared_validation_and_reserved_rejected(self):
+        for bad in ("CON.json", "latest .json", "latest.json ", "../x.json", "a/b.json"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                make_release.main([
+                    "--app", "MyApp", "--version", "1.2.0", "--src", str(self.dist),
+                    "--manifest-name", bad, "--out", str(self.out),
+                ])
+
+    def test_expires_must_be_future_with_margin_and_after_published(self):
+        _, msg, _ = self.run_release("--expires", "2000-01-01T00:00:00Z", expect_fail=True)
+        self.assertIn("至少 1 小时", msg)
+        # 在 1 小时余量内也拒绝
+        from datetime import datetime, timedelta, timezone
+        soon = (datetime.now(timezone.utc) + timedelta(minutes=5)).replace(microsecond=0)
+        _, msg, _ = self.run_release("--expires", soon.isoformat(), expect_fail=True)
+        self.assertIn("至少 1 小时", msg)
+        # expires 早于 published_at 拒绝（published_at 过去但 expires 在 1h 后）
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        pub = (now + timedelta(hours=3)).isoformat()
+        exp = (now + timedelta(hours=2)).isoformat()
+        _, msg, _ = self.run_release("--published-at", pub, "--expires", exp, expect_fail=True)
+        self.assertIn("必须晚于 --published-at", msg)
+
+    def test_url_base_http_warns_and_fail_on_sensitive(self):
+        (self.dist / "config.json").write_text("{}", "utf-8")
+        rc, _, out = self.run_release("--url-base", "http://example.com/updates")
+        self.assertEqual(rc, 0)
+        self.assertIn("--url-base 使用明文 http://", out)
+        self.assertIn("疑似配置/数据文件", out)
+        self.out = self.tmp / "release2"
+        _, msg, _ = self.run_release("--fail-on-sensitive", expect_fail=True)
+        self.assertIn("--fail-on-sensitive", msg)
+        self.assertFalse((self.out / "latest.json").exists())
+
+    def test_verify_zip_rejects_nfc_duplicate_names(self):
+        zpath = self.tmp / "nfc.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("MyApp.exe", b"MZ")
+            zf.writestr("caf\u00e9.txt", b"a")
+            zf.writestr("cafe\u0301.txt", b"b")
+        with self.assertRaises(SystemExit) as cm:
+            make_release.verify_zip(zpath, "MyApp.exe", ["MyApp.exe", "caf\u00e9.txt", "cafe\u0301.txt"])
+        self.assertIn("重复", str(cm.exception))
+
+    def test_metadata_versions_are_consistent_in_template_repo(self):
+        root = _ROOT
+        if (root / "autoupdate.json").exists():
+            self.skipTest("目标工程副本不校验模板版本元数据")
+        version = au.__version__
+        py_text = (root / "pyproject.toml").read_text("utf-8")
+        self.assertIn(f'version = "{version}"', py_text)
+        example = json.loads((root / "autoupdate.example.json").read_text("utf-8"))
+        self.assertEqual(example["template_version"], version)
+        changelog = (root / "CHANGELOG.md").read_text("utf-8")
+        top_version = ""
+        for line in changelog.splitlines():
+            if line.startswith("## ["):
+                top_version = line[len("## ["):].split("]", 1)[0]
+                break
+        self.assertEqual(top_version, version)
+
+    def test_keygen_overwrite_backs_up_old_key_with_restricted_mode(self):
+        old_text = self.keyfile.read_text("utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            keygen.main(["--out", str(self.keyfile), "--force"])
+        out = buf.getvalue()
+        self.assertIn("备份到", out)
+        backups = list(self.keyfile.parent.glob("update_private.key.bak.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text("utf-8"), old_text)
+        self.assertNotEqual(self.keyfile.read_text("utf-8"), old_text)
+        if os.name != "nt":
+            self.assertEqual(os.stat(self.keyfile).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(backups[0]).st_mode & 0o777, 0o600)
+
 if __name__ == "__main__":
     unittest.main()

@@ -840,6 +840,266 @@ class InitProjectReuseTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self._init("--exe", bad)
 
+    def test_config_prefix_isolates_manifest_out_channel_and_gitignore(self):
+        self.assertEqual(self._init(), 0)
+        self.assertEqual(self._init("--config-prefix", "beta"), 0)
+        base_cfg = json.loads((self.target / "autoupdate.json").read_text("utf-8"))
+        beta_cfg = json.loads((self.target / "autoupdate-beta.json").read_text("utf-8"))
+        self.assertEqual(base_cfg["paths"]["manifest_name"], "latest.json")
+        self.assertEqual(base_cfg["paths"]["out"], "release")
+        self.assertEqual(beta_cfg["paths"]["manifest_name"], "latest-beta.json")
+        self.assertEqual(beta_cfg["paths"]["out"], "release-beta")
+        for src in beta_cfg["sources"]:
+            self.assertIn("latest-beta.json", src["manifest_url"])
+        gi_config = (self.target / "autoupdate_config.py").read_text("utf-8")
+        beta_client = (self.target / "autoupdate_config_beta.py").read_text("utf-8")
+        self.assertIn('STATE_CHANNEL = "stable"', gi_config)
+        self.assertIn('STATE_CHANNEL = "beta"', beta_client)
+        self.assertIn("channel=cfg.STATE_CHANNEL", beta_client)
+        gi = (self.target / ".gitignore").read_text("utf-8")
+        for line in ("dist/", "*.spec", "release-beta/"):
+            self.assertIn(line, gi)
+        # 客户端用 beta 通道加载后与 stable 状态目录隔离
+        spec = importlib.util.spec_from_file_location("generated_beta_cfg", self.target / "autoupdate_config_beta.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        os.environ["LOCALAPPDATA"] = str(self.tmp / "la")
+        try:
+            ub = au.AutoUpdater(mod.APP_NAME, mod.APP_VERSION, exe_name=mod.EXE_NAME,
+                                manifest_urls=mod.MANIFEST_URLS, trusted_keys=mod.TRUSTED_KEYS,
+                                channel=mod.STATE_CHANNEL)
+            us = au.AutoUpdater(mod.APP_NAME, mod.APP_VERSION, exe_name=mod.EXE_NAME,
+                                manifest_urls=mod.MANIFEST_URLS, trusted_keys=mod.TRUSTED_KEYS,
+                                channel="stable")
+            self.assertNotEqual(ub.work_dir, us.work_dir)
+            self.assertTrue(ub.work_dir.name.endswith("-beta"))
+        finally:
+            os.environ.pop("LOCALAPPDATA", None)
+
+    def test_bump_syncs_pyproject_dry_run_and_invalid_old_version(self):
+        self.assertEqual(self._init("--with-ci"), 0)
+        cfg = self.target / "autoupdate.json"
+        pyproject = self.target / "pyproject.toml"
+        self.assertEqual(bump_version.main(["1.1.0", "--config", str(cfg)]), 0)
+        self.assertIn('version = "1.1.0"', pyproject.read_text("utf-8"))
+        before = (cfg.read_bytes(), (self.target / "autoupdate_config.py").read_bytes(), pyproject.read_bytes())
+        self.assertEqual(bump_version.main(["1.2.0", "--config", str(cfg), "--dry-run"]), 0)
+        self.assertEqual((cfg.read_bytes(), (self.target / "autoupdate_config.py").read_bytes(), pyproject.read_bytes()), before)
+        data = json.loads(cfg.read_text("utf-8"))
+        data["app"]["version"] = "not-semver"
+        cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        with self.assertRaises(SystemExit) as cm:
+            bump_version.main(["1.3.0", "--config", str(cfg)])
+        self.assertIn("非法", str(cm.exception))
+
+    def test_bump_tag_failure_rolls_back_all_files(self):
+        self.assertEqual(self._init("--with-ci"), 0)
+        cfg = self.target / "autoupdate.json"
+        client = self.target / "autoupdate_config.py"
+        pyproject = self.target / "pyproject.toml"
+        before = (cfg.read_bytes(), client.read_bytes(), pyproject.read_bytes())
+        real_run = bump_version.subprocess.run
+
+        def fake_run(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd[:2] == ["git", "tag"] and "-a" in cmd:
+                class R:
+                    returncode = 128
+                    stderr = "simulated tag failure"
+                    stdout = ""
+                return R()
+            return real_run(cmd, *a, **kw)
+
+        with mock.patch.object(bump_version, "_validate_tag_prereqs", return_value=None), \
+                mock.patch.object(bump_version.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(SystemExit):
+                bump_version.main(["1.5.0", "--config", str(cfg), "--tag"])
+        self.assertEqual((cfg.read_bytes(), client.read_bytes(), pyproject.read_bytes()), before)
+
+    def test_publish_preflight_rejects_bad_second_source_before_any_build(self):
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.1.0")
+        cfg = self.target / "autoupdate.json"
+        self.assertEqual(bump_version.main(["1.1.0", "--config", str(cfg)]), 0)
+        data = json.loads(cfg.read_text("utf-8"))
+        data["sources"].append({"name": "bad", "type": "unknown-type", "repo": "alice/NotesApp"})
+        cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        with self.assertRaises(SystemExit) as cm:
+            publish_release.main(["--config", str(cfg), "--version", "1.1.0", "--dry-run"])
+        self.assertIn("不支持", str(cm.exception))
+        self.assertFalse((self.target / "release").exists())
+        # out 冲突也必须在构建前发现
+        data["sources"].pop()
+        data["sources"][1]["out"] = data["sources"][0].get("out", "release/github")
+        cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        with self.assertRaises(SystemExit) as cm:
+            publish_release.main(["--config", str(cfg), "--version", "1.1.0", "--dry-run"])
+        self.assertIn("目录冲突", str(cm.exception))
+        self.assertFalse((self.target / "release").exists())
+
+    def test_publish_static_verify_flag_calls_verify_and_notes_none_keeps_body(self):
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.1.0")
+        cfg_path = self.target / "autoupdate.json"
+        self.assertEqual(bump_version.main(["1.1.0", "--config", str(cfg_path)]), 0)
+        cfg = json.loads(cfg_path.read_text("utf-8"))
+        cfg["sources"] = [{
+            "name": "static", "type": "static", "tag_prefix": "v",
+            "manifest_url": "https://example.com/update/latest.json", "out": "release-static",
+        }]
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+        with mock.patch.object(publish_release, "_verify_manifest_url") as verify:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = publish_release.main(["--config", str(cfg_path), "--version", "1.1.0",
+                                           "--source", "static", "--verify-static"])
+        self.assertEqual(rc, 0)
+        verify.assert_called_once()
+        self.assertIn("static 源已上传并回读校验通过", buf.getvalue())
+
+        # publish_github(notes=None) 不发送 body 字段（保留已有说明）；notes="" 显式清空
+        zip_path = self.tmp / "App-1.1.0.zip"
+        zip_path.write_bytes(b"PK")
+        manifest_path = self.tmp / "latest.json"
+        manifest_path.write_text('{"version":"1.1.0"}', "utf-8")
+        calls = []
+
+        def fake_http(method, url, *, headers=None, data=None, timeout=120):
+            calls.append((method, url, data))
+            clean = url.split("?", 1)[0]
+            if method == "GET" and clean.endswith("/releases/tags/v1.1.0"):
+                return 200, b'{"id":99}'
+            if method == "PATCH" and clean.endswith("/releases/99"):
+                return 200, b'{"id":99}'
+            if method == "GET" and clean.endswith("/releases/99/assets"):
+                return 200, b"[]"
+            if method == "POST" and "uploads.github.com" in clean:
+                return 201, b'{"id":7}'
+            return 500, b"unexpected"
+
+        with mock.patch.object(publish_release, "_http_request", side_effect=fake_http):
+            publish_release.publish_github("alice/App", "v1.1.0", "1.1.0", None,
+                                           [zip_path, manifest_path], "tok")
+        patch_body = json.loads([d for m, u, d in calls if m == "PATCH"][0].decode())
+        self.assertNotIn("body", patch_body)
+        calls.clear()
+        with mock.patch.object(publish_release, "_http_request", side_effect=fake_http):
+            publish_release.publish_github("alice/App", "v1.1.0", "1.1.0", "",
+                                           [zip_path, manifest_path], "tok")
+        patch_body = json.loads([d for m, u, d in calls if m == "PATCH"][0].decode())
+        self.assertEqual(patch_body["body"], "")
+
+    def test_fetch_online_version_distinguishes_github_private_404_and_reads_token_prerelease(self):
+        calls = []
+
+        def fake_http(method, url, **kw):
+            calls.append((method, url))
+            if url.startswith("https://github.com/alice/App/releases/latest/download/latest.json"):
+                return 404, b"{}"
+            if "api.github.com/repos/alice/App/releases?per_page=1" in url and "Authorization" not in (kw.get("headers") or {}):
+                return 403, b'{"message":"rate limit"}'
+            if "api.github.com/repos/alice/App/releases?per_page=100" in url:
+                return 200, json.dumps([{
+                    "tag_name": "v1.9.0-beta.1", "draft": False, "prerelease": True,
+                    "assets": [{"id": 5, "name": "latest.json"}],
+                }]).encode()
+            if url.endswith("/releases/assets/5"):
+                return 200, b'{"version":"1.9.0-beta.1"}'
+            if "api.github.com/repos/alice/App/releases?per_page=1" in url:
+                return 200, b"[]"
+            return 500, b"unexpected"
+
+        with mock.patch.object(publish_release, "_http_request", side_effect=fake_http), \
+                mock.patch.object(publish_release.time, "sleep"):
+            # 无 token：URL 404 + API 403 -> 显式失败而不是当未发布
+            with self.assertRaises(SystemExit) as cm:
+                publish_release._fetch_online_version(
+                    {"manifest_url": "https://github.com/alice/App/releases/latest/download/latest.json",
+                     "repo": "alice/App"}, "github-release", "main", None)
+            self.assertIn("无法确认", str(cm.exception))
+            # 无 token：URL 404 + 公开 API 确实为空 -> 未发布
+            def fake_http2(m, u, **kw):
+                return (200, b"[]") if "per_page=1" in u else (404, b"{}")
+
+            with mock.patch.object(publish_release, "_http_request", side_effect=fake_http2), \
+                    mock.patch.object(publish_release.time, "sleep"):
+                self.assertIsNone(publish_release._fetch_online_version(
+                    {"manifest_url": "https://github.com/alice/App/releases/latest/download/latest.json",
+                     "repo": "alice/App"}, "github-release", "main", None))
+            # 有 token：走 Releases API 读取 prerelease manifest 内容
+            self.assertEqual(publish_release._fetch_online_version(
+                {"manifest_url": "https://github.com/alice/App/releases/latest/download/latest.json",
+                 "repo": "alice/App"}, "github-release", "main", "tok"), "1.9.0-beta.1")
+
+    def test_publish_manifest_commit_failure_gives_immediate_retry_message(self):
+        zip_path = self.tmp / "App-1.1.0.zip"
+        zip_path.write_bytes(b"PK")
+        manifest_path = self.tmp / "latest.json"
+        manifest_path.write_text('{"version":"1.1.0"}', "utf-8")
+        uploads = []
+
+        def fake_http(method, url, *, headers=None, data=None, timeout=120):
+            clean = url.split("?", 1)[0]
+            if method == "GET" and clean.endswith("/releases/tags/v1.1.0"):
+                return 200, b'{"id":99}'
+            if method == "PATCH" and clean.endswith("/releases/99"):
+                return 200, b'{"id":99}'
+            if method == "GET" and clean.endswith("/releases/99/assets"):
+                return 200, b"[]"
+            if method == "POST" and "uploads.github.com" in clean:
+                uploads.append(clean + "?" + url.split("?", 1)[1])
+                if len(uploads) == 1:
+                    return 201, b'{"id":7}'
+                return 500, b"manifest upload failed"
+            return 500, b"unexpected"
+
+        with mock.patch.object(publish_release, "_http_request", side_effect=fake_http):
+            with self.assertRaises(SystemExit) as cm:
+                publish_release.publish_github("alice/App", "v1.1.0", "1.1.0", "notes",
+                                               [zip_path, manifest_path], "tok")
+        self.assertIn("manifest 上传失败，需立即重试", str(cm.exception))
+
+        gitee_attach = []
+
+        def fake_gitee(method, url, *, headers=None, data=None, timeout=120):
+            clean = url.split("?", 1)[0]
+            if clean.endswith("/releases/tags/v1.1.0") and method == "GET":
+                return 404, b"{}"
+            if clean.endswith("/releases") and method == "POST":
+                return 201, b'{"id":77,"assets":[]}'
+            if clean.endswith("/releases/77/attach_files") and method == "POST":
+                gitee_attach.append(data)
+                return 201, b'{"id":6}'
+            if "/contents/update" in clean:
+                if method == "GET":
+                    return 404, b"{}"
+                return 500, b"commit failed"
+            return 500, f"unexpected {method} {url}".encode()
+
+        with mock.patch.object(publish_release, "_http_request", side_effect=fake_gitee):
+            with self.assertRaises(SystemExit) as cm:
+                publish_release.publish_gitee("alice/App", "main", "v1.1.0", "1.1.0", "notes",
+                                              zip_path, manifest_path, "update/latest.json", "App", "tok")
+        self.assertIn("manifest 提交失败，需立即重试", str(cm.exception))
+        self.assertEqual(len(gitee_attach), 1)
+
+    def test_init_scaffold_includes_publish_workflow_ci_matrix_and_pyproject_version(self):
+        self.assertEqual(self._init("--with-ci", "--version", "2.3.0"), 0)
+        wf = self.target / ".github" / "workflows" / "publish-release.yml"
+        self.assertTrue(wf.is_file())
+        self.assertIn("UPDATE_SIGN_KEY", wf.read_text("utf-8"))
+        self.assertIn("AUTOUPDATE_SIGN_KEY", wf.read_text("utf-8"))
+        self.assertIn("Remove restored signing key", wf.read_text("utf-8"))
+        self.assertIn("git add pyproject.toml", wf.read_text("utf-8"))
+        ci = (self.target / ".github" / "workflows" / "ci.yml").read_text("utf-8")
+        self.assertIn("concurrency:", ci)
+        self.assertIn("timeout-minutes: 20", ci)
+        self.assertIn("windows-latest", ci)
+        self.assertIn('version = "2.3.0"', (self.target / "pyproject.toml").read_text("utf-8"))
+        sec = (self.target / "SECURITY.md").read_text("utf-8")
+        self.assertNotIn("`docs/`", sec)
+        meta = json.loads((self.target / ".autoupdate-template.json").read_text("utf-8"))
+        self.assertIn(".github/workflows/publish-release.yml", meta["files"])
+
     def test_publish_workflow_order_and_safety_guards(self):
         text = (init_project._ROOT / "examples" / "workflows" / "publish-release.yml").read_text("utf-8")
         self.assertIn("concurrency:", text)
