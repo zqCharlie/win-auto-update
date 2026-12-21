@@ -1212,5 +1212,110 @@ class SixReviewHardeningTests(UpdaterTestBase):
             ok.download()
 
 
+class SevenReviewUpdaterTests(UpdaterTestBase):
+    def _prepared_install(self, version="2.0.0"):
+        self.write_manifest(self.build_release(version=version)[0])
+        u = self.make_updater()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old")
+        staging = u.work_dir / "staging"
+        staging.mkdir(parents=True)
+        (staging / "MyApp.exe").write_bytes(b"new")
+        u._manifest = {"version": version}
+        return u, staging
+
+    def test_manifest_name_tightened_and_channel_mapping(self):
+        for bad in ("my latest.json", "update latest.json", "latest-beta .json", "latest.name.json.bak"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                au.validate_manifest_name(bad)
+        self.assertEqual(au.validate_manifest_name("latest-beta.json"), "latest-beta.json")
+        self.assertEqual(au.manifest_channel("latest.json"), "stable")
+        self.assertEqual(au.manifest_channel("LATEST.JSON"), "stable")
+        self.assertEqual(au.manifest_channel("latest-beta.json"), "beta")
+        self.assertTrue(au.is_stable_channel_manifest("latest.json"))
+        self.assertFalse(au.is_stable_channel_manifest("latest-beta.json"))
+
+    def test_zip_member_rejects_windows_invalid_chars_and_leading_space(self):
+        for bad in ("a*b.txt", "a?b.txt", 'a"b.txt', "a<b.txt", "a>b.txt", "a|b.txt", " leading.txt",
+                    "dir/ leading.txt", "trail.txt ", "file. ", "dir./file.txt", "dir /file.txt"):
+            with self.subTest(bad=bad), self.assertRaises(UpdateError):
+                au._validate_zip_member_name(bad)
+        self.assertEqual(au._validate_zip_member_name("dir/MyApp.exe"), "dir/MyApp.exe")
+        self.assertEqual(au._validate_zip_member_name(".hidden/file.txt"), ".hidden/file.txt")
+
+    def test_safe_name_does_not_collide_and_channel_lowercased(self):
+        u1 = AutoUpdater(
+            "MyApp", "1.0.0", exe_name="MyApp.exe", manifest_urls=[str(self.src / "latest.json")],
+            allow_local_sources=True, trusted_keys={KID: PUB.hex()})
+        u2 = AutoUpdater(
+            "MyApp_", "1.0.0", exe_name="MyApp.exe", manifest_urls=[str(self.src / "latest.json")],
+            allow_local_sources=True, trusted_keys={KID: PUB.hex()})
+        self.assertEqual(u1.work_dir.name, "MyApp")
+        self.assertEqual(u2.work_dir.name, "MyApp_")
+        self.assertNotEqual(u1.work_dir, u2.work_dir)
+        upper = AutoUpdater(
+            "MyApp", "1.0.0", exe_name="MyApp.exe", manifest_urls=[str(self.src / "latest.json")],
+            allow_local_sources=True, trusted_keys={KID: PUB.hex()}, channel="Stable")
+        lower = AutoUpdater(
+            "MyApp", "1.0.0", exe_name="MyApp.exe", manifest_urls=[str(self.src / "latest.json")],
+            allow_local_sources=True, trusted_keys={KID: PUB.hex()}, channel="stable")
+        self.assertEqual(upper.channel, "stable")
+        self.assertEqual(upper.work_dir, lower.work_dir)
+        upper.work_dir.mkdir(parents=True, exist_ok=True)
+        upper._save_state({"channel": upper.channel})
+        self.assertEqual(json.loads(upper.state_file.read_text("utf-8"))["channel"], "stable")
+
+    def test_default_exe_name_non_frozen_error_has_explicit_hint(self):
+        fake_exe = self.tmp / "python3.11"
+        fake_exe.write_text("", "utf-8")
+        with mock.patch.object(sys, "executable", str(fake_exe)), \
+                mock.patch.object(sys, "frozen", False, create=True):
+            with self.assertRaises(ValueError) as cm:
+                AutoUpdater("MyApp", "1.0.0", manifest_urls=[str(self.src / "latest.json")],
+                            allow_local_sources=True, trusted_keys={KID: PUB.hex()})
+        self.assertIn("非 frozen 环境请显式传入 exe_name='YourApp.exe'", str(cm.exception))
+
+    def test_install_rejects_active_apply_lock_and_atomic_lock_written(self):
+        u, staging = self._prepared_install()
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        fresh = u.work_dir / "apply_update_active.lock"
+        fresh.write_text("999", "utf-8")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+            popen.assert_not_called()
+        self.assertIn("已有更新正在安装", str(cm.exception))
+        self.assertIn("apply_update", str(cm.exception))
+        # 超 24h 的旧锁不拦截，但新一次安装会原子创建自己的锁并写 pid/时间
+        old_time = time.time() - 48 * 3600
+        os.utime(fresh, (old_time, old_time))
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            bat = u.install(staging)
+            popen.assert_called_once()
+        new_locks = [lp for lp in u.work_dir.glob("apply_update_*.lock") if lp != fresh]
+        self.assertEqual(len(new_locks), 1)
+        content = new_locks[0].read_text("utf-8")
+        self.assertIn(f"pid={os.getpid()}", content)
+        self.assertIn("started_at=", content)
+        self.assertEqual(new_locks[0].stem, bat.stem)
+        active = u._active_apply_locks()
+        self.assertEqual(active, [new_locks[0]])
+
+    def test_install_lock_create_conflict_cleans_up(self):
+        u, staging = self._prepared_install()
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(u, "_check_install_preconditions"), \
+                mock.patch.object(au.os, "open", side_effect=FileExistsError("exists")), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+            popen.assert_not_called()
+        self.assertIn("apply_update 锁已存在", str(cm.exception))
+        self.assertIsNone(u._instance_lock)
+
+
 if __name__ == "__main__":
     unittest.main()
