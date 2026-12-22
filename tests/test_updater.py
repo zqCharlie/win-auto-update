@@ -593,7 +593,7 @@ class LockAndCleanupTests(UpdaterTestBase):
         start_i = text.index(":write_result")
         end_i = text.index(":end", start_i)
         wr = text[start_i:end_i]
-        self.assertIn('if /i "%STATUS%"=="ok" if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\\%EXENAME%"', wr)
+        self.assertIn('if /i "%STATUS%"=="ok" if /i "%AUTOSTART%"=="1" start "" /D "%APPDIR%" "%APPDIR%\\%EXENAME%"', wr)
         self.assertNotIn('"rollback_failed" if', wr)
         # 成功分支才写 ok 并启动
         ok_block = text[text.index(":ok"):text.index(":backup_failed")]
@@ -756,10 +756,12 @@ class InstallAndLockTests(UpdaterTestBase):
             u.install(staging)
         argv = popen.call_args.args[0]
         cwd = popen.call_args.kwargs["cwd"]
-        self.assertTrue(argv[0].replace("\\", "/").lower().endswith("system32/cmd.exe"))
-        self.assertIn("/d", argv)
-        self.assertIn("/c", argv)
-        self.assertTrue(str(argv[-1]).endswith(".bat"))
+        # 字符串命令行：/s + 双层引号，cmd 剥外层后仍保留批处理路径引号（兼容路径含空格 / & / ()）
+        self.assertIsInstance(argv, str)
+        self.assertIn('" /d /s /c ""', argv)
+        self.assertEqual(argv.count('"'), 6)
+        self.assertTrue(argv.split('"')[1].replace("\\", "/").lower().endswith("system32/cmd.exe"))
+        self.assertTrue(argv.endswith('.bat""'))
         self.assertTrue(cwd.replace("\\", "/").lower().endswith("system32"))
 
     def test_download_and_install_acquires_lock_once(self):
@@ -1074,7 +1076,7 @@ class FiveReviewHardeningTests(UpdaterTestBase):
         # rollback_failed 分支没有任何自动启动 exe 的条件
         wr = data[data.index(":write_result"):data.index(":end")]
         self.assertNotIn('"rollback_failed" if', wr)
-        self.assertEqual(wr.count('start "" "%APPDIR%'), 3)
+        self.assertEqual(wr.count('start "" /D "%APPDIR%" "%APPDIR%'), 3)
 
     def test_cleanup_rotates_old_logs_and_keeps_latest_ten(self):
         self.write_manifest(self.build_release()[0])
@@ -1417,6 +1419,57 @@ class SevenReviewUpdaterTests(UpdaterTestBase):
             popen.assert_not_called()
         self.assertIn("apply_update 锁已存在", str(cm.exception))
         self.assertIsNone(u._instance_lock)
+
+
+class FinalQaBatAndCmdTests(unittest.TestCase):
+    """v1.4.7 质检整改回归：bat 重启工作目录、cmd 命令行引号、UTF-8 bat 的 chcp。"""
+
+    def test_apply_bat_restarts_exe_in_app_dir(self):
+        text = au.render_apply_bat(r"C:\Apps\My App", r"C:\Work\staging", 1, "MyApp.exe", True)
+        for status in ("ok", "backup_failed", "rolled_back"):
+            self.assertIn(
+                f'if /i "%STATUS%"=="{status}" if /i "%AUTOSTART%"=="1" '
+                f'start "" /D "%APPDIR%" "%APPDIR%\\%EXENAME%"',
+                text,
+            )
+
+    def test_apply_cmdline_quotes_bat_path_with_double_layer(self):
+        cmdline = au._apply_cmdline(r"C:\Users\R&D X\AppData\Local\AppUpdater\MyApp\apply_update_1.bat")
+        self.assertIn('" /d /s /c ""', cmdline)
+        self.assertTrue(cmdline.endswith('.bat""'))
+        self.assertIn(r'C:\Users\R&D X\AppData\Local\AppUpdater\MyApp\apply_update_1.bat', cmdline)
+        self.assertEqual(cmdline.count('"'), 6)
+
+    def test_write_bat_adds_chcp_only_for_utf8_encoding(self):
+        with tempfile.TemporaryDirectory(prefix="bat-enc-") as td:
+            p = Path(td) / "a.bat"
+            text = au.render_apply_bat(r"C:\应用\App", r"C:\工作\staging", 1, "MyApp.exe", True)
+            with mock.patch.object(au.locale, "getpreferredencoding", return_value="utf-8"):
+                au._write_bat(p, text)
+            data = p.read_bytes()
+            self.assertTrue(data.startswith(b"@echo off\r\nchcp 65001 >nul\r\n"))
+            self.assertIn("应用".encode("utf-8"), data)
+            with mock.patch.object(au.locale, "getpreferredencoding", return_value="gbk"):
+                au._write_bat(p, text)
+            data = p.read_bytes()
+            self.assertTrue(data.startswith(b"@echo off\r\nsetlocal"))
+            self.assertNotIn(b"chcp 65001", data)
+            self.assertIn("应用".encode("gbk"), data)
+
+    def test_write_bat_falls_back_to_chcp_on_encode_error_even_non_utf8_locale(self):
+        with tempfile.TemporaryDirectory(prefix="bat-enc-") as td:
+            p = Path(td) / "b.bat"
+            text = au.render_apply_bat(r"C:\应用\App", r"C:\staging", 1, "MyApp.exe", True)
+            # ascii 是合法编码但编不了中文：异常路径应切到 UTF-8 并补 chcp 65001
+            with mock.patch.object(au.locale, "getpreferredencoding", return_value="ascii"):
+                au._write_bat(p, text)
+            data = p.read_bytes()
+            self.assertTrue(data.startswith(b"@echo off\r\nchcp 65001 >nul\r\n"))
+            self.assertIn("应用".encode("utf-8"), data)
+
+    def test_redact_ipv6_keeps_brackets(self):
+        self.assertEqual(au._redact("https://[::1]:8443/a/b?token=x"), "https://[::1]:8443/a/b")
+        self.assertEqual(au._redact("https://alice:pw@example.com/a/b?x=1"), "https://example.com/a/b")
 
 
 if __name__ == "__main__":

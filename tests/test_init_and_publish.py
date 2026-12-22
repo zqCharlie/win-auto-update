@@ -1498,5 +1498,123 @@ class SevenReviewInitPublishTests(unittest.TestCase):
         self.assertIn("--fail-under=80", main_ci)
 
 
+class FinalQaFixTests(unittest.TestCase):
+    """v1.4.7 质检整改回归：占位符下载地址、URL 脱敏、--source 校验、pyproject 同步保真。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="wau-qa-")
+        self.tmp = Path(self._tmp.name)
+        self.target = self.tmp / "NotesApp"
+        (self.target / "keys").mkdir(parents=True)
+        (self.target / "keys" / "update_private.key").write_text(secrets.token_hex(32), "utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _init(self, *extra):
+        return init_project.main([
+            "--app", "NotesApp", "--exe", "NotesApp.exe", "--version", "1.0.0",
+            "--github-repo", "alice/NotesApp", "--gitee-repo", "alice/NotesApp",
+            "--branch", "main", "--sign-key", str(self.target / "keys" / "update_private.key"),
+            "--target", str(self.target), *extra,
+        ])
+
+    def _make_dist(self, version="1.0.0"):
+        dist = self.target / "dist" / "NotesApp"
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / "NotesApp.exe").write_bytes(b"MZ notes app " + version.encode())
+
+    def test_zip_url_base_name_placeholder_not_duplicated(self):
+        # {name} 已经是完整文件名时不能再追加一次 zip 文件名
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.1.0")
+        self.assertEqual(bump_version.main(["1.1.0", "--config", str(self.target / "autoupdate.json")]), 0)
+        cfg_path = self.target / "autoupdate.json"
+        cfg = json.loads(cfg_path.read_text("utf-8"))
+        for src in cfg["sources"]:
+            if src["name"] == "gitee":
+                src["zip_url_base"] = "https://downloads.example.com/releases/{version}/{name}"
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+        self.assertEqual(publish_release.main([
+            "--config", str(cfg_path), "--version", "1.1.0", "--source", "gitee", "--dry-run",
+        ]), 0)
+        manifest = json.loads((self.target / "release" / "gitee" / "latest.json").read_text("utf-8"))
+        self.assertEqual(
+            manifest["url"],
+            "https://downloads.example.com/releases/1.1.0/NotesApp-1.1.0-win64.zip",
+        )
+        # 直接调用 make_release --url-base 同样不重复
+        out = self.tmp / "direct"
+        self.assertEqual(make_release.main([
+            "--app", "NotesApp", "--version", "2.0.0", "--exe", "NotesApp.exe",
+            "--src", str(self.target / "dist" / "NotesApp"),
+            "--out", str(out), "--url-base", "https://downloads.example.com/{version}/{name}",
+        ]), 0)
+        direct = json.loads((out / "latest.json").read_text("utf-8"))
+        self.assertEqual(direct["url"], "https://downloads.example.com/2.0.0/NotesApp-2.0.0-win64.zip")
+
+    def test_direct_url_base_directory_prefix_still_appends_filename(self):
+        self._make_dist("1.0.0")
+        out = self.tmp / "prefix"
+        self.assertEqual(make_release.main([
+            "--app", "NotesApp", "--version", "1.0.0", "--exe", "NotesApp.exe",
+            "--src", str(self.target / "dist" / "NotesApp"),
+            "--out", str(out), "--url-base", "https://downloads.example.com/files/",
+        ]), 0)
+        manifest = json.loads((out / "latest.json").read_text("utf-8"))
+        self.assertEqual(manifest["url"], "https://downloads.example.com/files/NotesApp-1.0.0-win64.zip")
+
+    def test_http_error_log_redacts_userinfo_and_ipv6_keeps_brackets(self):
+        self.assertEqual(
+            publish_release._redact_url("https://alice:s3cr3t@example.com/a/b?token=x#frag"),
+            "https://example.com/a/b",
+        )
+        self.assertEqual(publish_release._redact_url("https://[::1]:8443/a/b?token=x"), "https://[::1]:8443/a/b")
+        self.assertEqual(au._redact("https://alice:s3cr3t@example.com/a/b?token=x"), "https://example.com/a/b")
+        self.assertEqual(au._redact("https://[::1]:8443/a/b?token=x"), "https://[::1]:8443/a/b")
+        with mock.patch.object(publish_release.urllib.request, "urlopen", side_effect=OSError("boom")):
+            with self.assertRaises(SystemExit) as cm:
+                publish_release._http_request(
+                    "GET", "https://alice:s3cr3t@example.com/latest.json?token=TOPSECRET#f", retries=1,
+                )
+        msg = str(cm.exception)
+        self.assertNotIn("s3cr3t", msg)
+        self.assertNotIn("alice", msg)
+        self.assertNotIn("TOPSECRET", msg)
+        self.assertIn("https://example.com/latest.json", msg)
+
+    def test_empty_source_selection_and_non_object_sources_fail_loudly(self):
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.0.0")
+        cfg_path = self.target / "autoupdate.json"
+        with self.assertRaises(SystemExit) as cm:
+            publish_release.main(["--config", str(cfg_path), "--version", "1.0.0", "--source", "", "--dry-run"])
+        self.assertIn("未选择任何有效源", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm2:
+            publish_release.main(["--config", str(cfg_path), "--version", "1.0.0", "--source", ",", "--dry-run"])
+        self.assertIn("未选择任何有效源", str(cm2.exception))
+        cfg = json.loads(cfg_path.read_text("utf-8"))
+        cfg["sources"] = ["github"]
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+        with self.assertRaises(SystemExit) as cm3:
+            publish_release.main(["--config", str(cfg_path), "--version", "1.0.0", "--source", "all", "--dry-run"])
+        self.assertIn("每一项必须是对象", str(cm3.exception))
+
+    def test_generated_project_self_test_runs_from_project_root(self):
+        # 工程根目录存在 autoupdate.json 时，self_test 不能被其 app.exe 干扰
+        self.assertEqual(self._init("--with-ci"), 0)
+        res = subprocess.run([sys.executable, str(self.target / "tools" / "self_test.py")],
+                             cwd=str(self.target), capture_output=True, text=True, timeout=120)
+        self.assertEqual(res.returncode, 0, res.stdout[-500:] + res.stderr[-500:])
+
+    def test_bump_pyproject_preserves_trailing_comment_and_crlf(self):
+        text = '[project]\r\nname = "NotesApp"\r\nversion = "1.0.0"  # keep me\r\nlicense = "MIT"\r\n'
+        rendered = bump_version._render_pyproject_version(text, "1.2.0")
+        self.assertEqual(
+            rendered,
+            '[project]\r\nname = "NotesApp"\r\nversion = "1.2.0"  # keep me\r\nlicense = "MIT"\r\n',
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
