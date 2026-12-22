@@ -2,6 +2,21 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.7] - 2026-12-22
+
+质检整改（下载地址占位符、日志脱敏残留、重启工作目录、cmd 传参引号、发布参数校验、版本同步保真）：
+
+- **`{name}` 占位符下载地址不再重复文件名（P2）**：`make_release.py --url-base` / `zip_url_base` 使用 `{name}`（或显式写出 zip 文件名）时，渲染结果本身就是完整下载地址；此前会再追加一遍 `/App-<ver>-<platform>.zip`，manifest `url` 文件名重复、客户端下载 404。未包含文件名（目录前缀）时仍自动追加。
+- **请求失败日志补齐 URL 脱敏（P2）**：`publish_release._http_request` 的失败/异常日志改用 `_redact_url`（此前只按 `?` 截断，未去掉 `user:pass@` 也未去 fragment，与 SECURITY 声明不一致）；`_redact_url` 与 `app_updater._redact` 对 IPv6 字面量保留方括号（`https://[::1]:8443/...`），不再输出畸形地址。
+- **自更新重启后的工作目录（P2）**：`cmd.exe` 在 `System32` 目录启动后，bat 的 `start "" "%APPDIR%\%EXENAME%"` 未指定 `/D`，新进程继承 `C:\Windows\System32` 作为工作目录（非管理员不可写、相对路径读写会失败）；三个重启分支改为 `start "" /D "%APPDIR%" ...`，恢复以安装目录为工作目录。
+- **cmd 传参兼容含 `&` 的路径（P2）**：`_install()` 启动替换脚本由 list 参数改为字符串命令行 `"<cmd.exe>" /d /s /c ""<bat>""`（新增 `app_updater._apply_cmdline`）；list2cmdline 的 `\"` 转义不被 cmd.exe 识别，用户名目录含 `&` 时批处理路径会被 `&` 截断。
+- **UTF-8 首选编码下 bat 补 `chcp 65001`（P3）**：`_write_bat` 在首选编码返回 UTF-8（Python UTF-8 模式 / UTF-8 系统区域）时此前会写出不含 `chcp` 的 UTF-8 bat，cmd 仍按 OEM 代码页解析导致中文路径乱码；现在只要最终写入编码是 UTF-8 就补 `chcp 65001 >nul`。
+- **`--source` 空值/逗号不再静默成功（P3）**：`publish_release.py --source ""` / `--source ","` 此前什么都不发布却打印“完成”并返回 0；现在直接报错“未选择任何有效源”。`sources` 中含非对象项会在 `--source` 过滤前给出明确错误，不再抛 AttributeError。
+- **`bump_version.py` 同步 pyproject 保真（P3）**：只替换版本值本身，保留行尾注释与 CRLF/LF 原换行，不再把 `version = "1.0.0"  # comment` 改写后丢掉注释或把该行变成 LF。
+- **脚手架 `self_test.py` 在工程根目录失败（P2）**：`init_project --with-ci` 生成的工程根目录存在 `autoupdate.json` 时，`python tools/self_test.py` 里的 `make_release` 会自动读取该配置的 `app.exe`（如 `App.exe`），与自测夹具 `MyApp.exe` 冲突报“目录 …/dist 下没有 App.exe”；`self_test.py` 现在显式传入 `--exe MyApp.exe`，并新增“生成工程后从根目录运行 self_test”回归。
+- **keygen 输出措辞（P3）**：权限未能自动收紧时不再误报“已限制为当前用户访问”。
+- **测试与发布**：新增 11 项回归测试；全量测试 185 项（182 通过、3 项 Windows-only 跳过），`ruff check .`、`tools/self_test.py` 通过；GitHub/Gitee 同步 `main`、`v1.4.7` tag 与 Release，提供完整源码 zip。
+
 ## [1.4.6] - 2026-12-22
 
 安全审计整改（覆盖密钥泄漏、发布日志凭据、提权边界、workflow 供应链与 Ed25519 公钥校验）：

@@ -6,12 +6,12 @@
 
 | 版本 | 支持状态 |
 |---|---|
-| 1.4.6 | 支持（当前版本；密钥文件强制拒绝打包、发布日志 URL 脱敏、默认拒绝提权自更新、绝对路径系统 cmd、workflow 供应链/私钥窗口加固、Ed25519 低阶公钥拒绝） |
-| 1.4.5 | 建议升级到 1.4.6（缺少 1.4.6 的发布打包与运行期安全加固） |
-| 1.4.4 | 建议升级到 1.4.6（更新覆盖会镜像删除安装目录包外文件，成功即删本轮备份） |
-| ≤ 1.4.3 | 建议升级到 1.4.6（缺少备份保留、GitHub 通道过滤/版本分页、apply 锁安装互斥、发布预检与多通道脚手架等） |
+| 1.4.7 | 支持（当前版本；重启进程恢复安装目录工作目录、cmd 传参 /s 双层引号兼容 `&` 路径、请求失败日志全量 URL 脱敏、UTF-8 bat 补 chcp、`--source` 空值报错、{name} 下载地址修复） |
+| 1.4.6 | 建议升级到 1.4.7（缺少 1.4.7 的重启工作目录 / cmd 引号 / 脱敏残留修复；保留密钥强制拒绝打包、提权拒绝、绝对路径 cmd、workflow 加固、Ed25519 低阶公钥拒绝） |
+| 1.4.5 | 建议升级到 1.4.7（缺少 1.4.6/1.4.7 的发布打包与运行期安全加固） |
+| ≤ 1.4.4 | 建议升级到 1.4.7（缺少备份保留、GitHub 通道过滤/版本分页、apply 锁安装互斥、发布预检与多通道脚手架等） |
 
-## 安全模型（1.2.1 起；1.4.6 延续并加固）
+## 安全模型（1.2.1 起；1.4.7 延续并加固）
 
 - **信任根在客户端**：客户端内置 `trusted_keys`（Ed25519 公钥映射），`check()` 先验签再比较版本；manifest 任一字段被改、签名缺失、`key_id` 未知都会拒绝该源。
 - **传输**：远程更新源默认只允许 `https`；HTTP 重定向逐跳校验并拒绝 https→http 降级，请求使用 `Accept-Encoding: identity`；`http`、`file://`、UNC、本地盘符必须显式开启 `allow_insecure_http` / `allow_local_sources`，仅用于本地自测或内网。
@@ -22,7 +22,7 @@
 - **构造期校验**：`trusted_keys` 的 key_id 必须为 16 位小写 hex 且等于公钥指纹，公钥必须为 64 位 hex；`manifest_urls` 在构造时就校验协议，非法配置不会拖到第一次 `check()` 才暴露；Windows 盘符（`C:\...` / `D:/...`）按本地源处理，需显式 `allow_local_sources=True`。签名发布端 `key_id` 固定由公钥推导，不再接受自定义别名。
 - **安装守卫**：`install()` / `download_and_install()` 要求 `sys.frozen` 为真，且 staging 只能是 `work_dir/staging` 或其子目录（拒绝 work_dir 根、download、backup），防止开发态误覆盖 venv 或把备份/下载目录 robocopy 进安装目录；`consume_update_result()` 记录 `last_install`，目标版本已安装成功但进程仍自报旧版本时停止自动更新，当前版本达到目标后自动清理标记。
 - **验签顺序**：先对 manifest 原始字段验签，再做字段归一化，避免第三方 manifest 的大写 sha256/带空白 version 被误判；exe 名与客户端不一致时拒绝该源。
-- **发布与运行期加固（1.4.6）**：`make_release.py` 对 `keys/`、`*.key`、`*.pem`、`*.p12`、`*.pfx`、`*.jks`、`*.kdbx`、`.env*`、`id_rsa`/`id_ed25519`、`.key.bak.*` 等密钥/凭据文件无条件拒绝打包；`publish_release.py` 默认传入 `--fail-on-sensitive`，配置/数据文件（`.json/.ini/.yaml/.db` 等）同样默认硬拒绝。发布脚本日志统一脱敏 URL（去掉 userinfo/query/fragment），不输出签名 URL 或访问 token。`AutoUpdater` 默认拒绝在管理员/elevated 进程执行自更新（`allow_elevated_install=False` 可显式覆盖，但须自行保证工作目录 ACL 仅当前用户可写）；Windows 通过绝对路径 `%SystemRoot%\System32\cmd.exe` 且在 `System32` 目录启动批处理，避免用户可写目录中的同名程序劫持。纯 Python Ed25519 验签与 `trusted_keys` 构造期均拒绝恒等点/低阶小群公钥。发布 workflow 固定 action commit SHA 与 PyInstaller 版本，签名私钥仅在测试/构建/dry-run 完成后恢复并在 `always()` 删除。`keygen.py` 在 Windows 使用 `icacls` 收紧私钥 ACL，并在失败时显式告警。
+- **发布与运行期加固（1.4.6）**：`make_release.py` 对 `keys/`、`*.key`、`*.pem`、`*.p12`、`*.pfx`、`*.jks`、`*.kdbx`、`.env*`、`id_rsa`/`id_ed25519`、`.key.bak.*` 等密钥/凭据文件无条件拒绝打包；`publish_release.py` 默认传入 `--fail-on-sensitive`，配置/数据文件（`.json/.ini/.yaml/.db` 等）同样默认硬拒绝。发布脚本日志统一脱敏 URL（去掉 userinfo/query/fragment），不输出签名 URL 或访问 token。`AutoUpdater` 默认拒绝在管理员/elevated 进程执行自更新（`allow_elevated_install=False` 可显式覆盖，但须自行保证工作目录 ACL 仅当前用户可写）；Windows 通过绝对路径 `%SystemRoot%\System32\cmd.exe` 且在 `System32` 目录启动批处理，避免用户可写目录中的同名程序劫持；批处理用 `/d /s /c ""<bat>""` 字符串命令行传参（路径含 `&`/空格不会被截断），重启 exe 时用 `start "" /D "%APPDIR%"` 恢复安装目录为工作目录；UTF-8 首选编码下写出 bat 会补 `chcp 65001`；请求失败日志（含 `_http_request`）同样剥离 userinfo/query/fragment 并保留 IPv6 方括号。纯 Python Ed25519 验签与 `trusted_keys` 构造期均拒绝恒等点/低阶小群公钥。发布 workflow 固定 action commit SHA 与 PyInstaller 版本，签名私钥仅在测试/构建/dry-run 完成后恢复并在 `always()` 删除。`keygen.py` 在 Windows 使用 `icacls` 收紧私钥 ACL，并在失败时显式告警。
 - **发布完整性校验**：GitHub 发布后用 Release API 校验该 tag 附件存在且大小一致（不依赖 `releases/latest` 别名）；Gitee 用 Contents API 校验仓库内 manifest 字节（不走 raw CDN）；同版本重发由 `--republish` 明确允许，低于现有版本必须显式 `--allow-downgrade`，`--force` 不再允许降级。
 - **发布前版本单调（1.4.2 / 1.4.4）**：`publish_release.py` 在构建前抓取各源线上 manifest 版本（Gitee 走 Contents API），线上更高默认拒绝，`--allow-downgrade` 才放行；抓取失败默认失败（离线显式 `--offline-check`）；GitHub 有 token 时按 manifest 附件归属通道并分页枚举 Release：只纳入同名 manifest 附件的 Release（不回退 tag），稳定清单 `latest.json` 跳过 prerelease 与预发布 tag，beta 清单只看同名附件；`bump_version.py` 默认拒绝降级与低于现存 `v*` tag 的版本；workflow 前置校验输入版本大于当前配置版本，且发布成功后才创建/校验 tag（不移动已有 tag），`notes` 留空不传 `--notes` 以保留旧说明。
 - **抗回滚/冻结与过期（1.4.3）**：客户端支持 manifest `expires` 过期拒绝；硬拒绝基线只认已成功安装并消费的 `installed_version` / `installed_published_at`（`highest_seen_*` 只做告警，避免“看到过但未安装”的版本把后续正常更新永久卡死）；`published_at` 仅在 `consume_update_result(status=ok)` 时按 `pending_install` 推进；`channel` 隔离工作目录与 `state.json`；`allow_rollback=True` 仅人工应急且不降低水位，`reset_rollback_state()` 用于显式清空抗回滚水位。这是本地状态级缓解，不等同于 TUF 的离线元数据根/快照签名。
