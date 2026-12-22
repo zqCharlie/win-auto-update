@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.5。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.6。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -58,7 +58,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-__version__ = "1.4.5"
+__version__ = "1.4.6"
 
 __all__ = [
     "VERSION_RE",
@@ -112,6 +112,30 @@ except Exception:  # pragma: no cover - 未安装时走纯 Python
 _MAX_MANIFEST_BYTES = 1024 * 1024  # 1 MiB
 _DEFAULT_MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 _DEFAULT_MAX_EXTRACT_ENTRIES = 20000
+
+
+def _is_process_elevated() -> bool:
+    """当前进程是否以管理员/elevated 令牌运行（仅 Windows 有实际判断）。"""
+    if not _IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _windows_system_root() -> Path:
+    return Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+
+
+def _system_cmd_exe() -> str:
+    """始终使用绝对路径的系统 cmd.exe，避免 cwd 中的同名程序被优先执行。"""
+    return str(_windows_system_root() / "System32" / "cmd.exe")
+
+
+def _system32_dir() -> Path:
+    return _windows_system_root() / "System32"
 
 
 class UpdateError(RuntimeError):
@@ -312,10 +336,21 @@ def ed25519_sign(seed: bytes, message: bytes) -> bytes:
     return R + S.to_bytes(32, "little")
 
 
+def _ed_public_key_is_small_order(public_key: bytes) -> bool:
+    """拒绝恒等点/阶 2/4/8 等低阶公钥，避免异常公钥导致非预期验签。"""
+    try:
+        point = _ed_decode(public_key)
+        return _ed_encode(_ed_scalar_mult(point, 8)) == _ed_encode((0, 1))
+    except Exception:
+        return True
+
+
 def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     """校验 Ed25519 签名；任何格式错误/校验失败都返回 False。"""
     try:
         if len(public_key) != 32 or len(signature) != 64:
+            return False
+        if _ed_public_key_is_small_order(public_key):
             return False
         if _crypto_ed25519 is not None:
             try:
@@ -728,6 +763,7 @@ class AutoUpdater:
         max_extract_entries: int = _DEFAULT_MAX_EXTRACT_ENTRIES,
         exe_verifier: Callable[[Path], None] | None = None,
         backup_keep_count: int = 3,
+        allow_elevated_install: bool = False,
     ) -> None:
         self.app_name = str(app_name)
         if not _APP_RE.match(self.app_name):
@@ -771,6 +807,7 @@ class AutoUpdater:
         if keep < 1 or keep > 50:
             raise ValueError("backup_keep_count 必须为 1..50 的整数")
         self.backup_keep_count = keep
+        self.allow_elevated_install = bool(allow_elevated_install)
         self.max_manifest_size = max_manifest_size
         self.max_download_size = max(0, int(max_download_size or 0)) or _DEFAULT_MAX_EXTRACT_BYTES
         self.max_extract_size = max_extract_size
@@ -789,6 +826,8 @@ class AutoUpdater:
             pub = bytes.fromhex(v)
             if public_key_id(pub) != k:
                 raise ValueError(f"trusted_keys key_id 与公钥不匹配: key_id={k}, 实际={public_key_id(pub)}")
+            if _ed_public_key_is_small_order(pub):
+                raise ValueError(f"trusted_keys 公钥无效或属于低阶小群: {k}")
             self.trusted_keys[k] = v
         self.allow_unsigned = bool(allow_unsigned)
         if not self.trusted_keys and not self.allow_unsigned:
@@ -1636,6 +1675,12 @@ class AutoUpdater:
                     )
         if not getattr(sys, "frozen", False):
             raise UpdateError("install() 仅支持 PyInstaller 打包后的 frozen exe；开发态 python 运行禁止覆盖环境")
+        if _is_process_elevated() and not self.allow_elevated_install:
+            raise UpdateError(
+                "检测到当前进程以管理员权限运行，拒绝执行自更新（更新工作目录位于用户可写目录，"
+                "存在本地提权/脚本劫持风险）；请以普通用户运行，或仅在自行确保工作目录 ACL 仅当前用户可写时"
+                "显式传入 allow_elevated_install=True"
+            )
         staging_resolved = staging.resolve()
         staging_root = (self.work_dir / "staging").resolve()
         if staging_resolved != staging_root and staging_root not in staging_resolved.parents:
@@ -1766,10 +1811,10 @@ class AutoUpdater:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
                 # 不提前消费/删除上一轮 update_result.txt 与 backup：
                 # 新脚本成功写入结果时会覆盖结果文件；若脚本启动失败，仍保留上次结果给主程序展示。
-                # 用 bat.name + cwd 启动，避开 cmd /c 对带空格路径的引号解析问题
+                # 使用绝对路径系统 cmd.exe，并在 System32 下运行，避免用户可写工作目录中的同名 exe/脚本劫持
                 subprocess.Popen(
-                    ["cmd.exe", "/c", bat.name],
-                    cwd=str(self.work_dir),
+                    [_system_cmd_exe(), "/d", "/c", str(bat)],
+                    cwd=str(_system32_dir()),
                     creationflags=flags,
                     close_fds=True,
                     stdin=subprocess.DEVNULL,
