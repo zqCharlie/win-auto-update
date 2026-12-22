@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.6。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.7。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -58,7 +58,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-__version__ = "1.4.6"
+__version__ = "1.4.7"
 
 __all__ = [
     "VERSION_RE",
@@ -136,6 +136,16 @@ def _system_cmd_exe() -> str:
 
 def _system32_dir() -> Path:
     return _windows_system_root() / "System32"
+
+
+def _apply_cmdline(bat: Path | str) -> str:
+    """构造传给 cmd.exe 的命令行（字符串，不走 list2cmdline）。
+
+    用 /s + 双层引号：cmd 剥掉最外层引号后仍保留批处理路径两侧的引号，
+    路径里的空格、&、() 等元字符不会被拆成额外命令；若传 list，list2cmdline 的
+    \\" 转义不被 cmd.exe 识别，路径含 & 时会被截断。
+    """
+    return f'"{_system_cmd_exe()}" /d /s /c ""{bat}""'
 
 
 class UpdateError(RuntimeError):
@@ -475,9 +485,10 @@ if defined SHOWBACKUP >> "%RESULT%" echo backup="%BACKUP%"
 if defined SHOWLOG >> "%RESULT%" echo log="%LOG%"
 >> "%RESULT%" echo time=%DATE% %TIME%
 rem rollback_failed 时安装目录状态未知，禁止自动启动 exe；ok/backup_failed/rolled_back 才按 AUTOSTART 启动旧版或新版
-if /i "%STATUS%"=="ok" if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
-if /i "%STATUS%"=="backup_failed" if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
-if /i "%STATUS%"=="rolled_back" if /i "%AUTOSTART%"=="1" start "" "%APPDIR%\%EXENAME%"
+rem /D "%APPDIR%"：cmd 本身在 System32 启动，重启的 exe 需要恢复以安装目录为工作目录
+if /i "%STATUS%"=="ok" if /i "%AUTOSTART%"=="1" start "" /D "%APPDIR%" "%APPDIR%\%EXENAME%"
+if /i "%STATUS%"=="backup_failed" if /i "%AUTOSTART%"=="1" start "" /D "%APPDIR%" "%APPDIR%\%EXENAME%"
+if /i "%STATUS%"=="rolled_back" if /i "%AUTOSTART%"=="1" start "" /D "%APPDIR%" "%APPDIR%\%EXENAME%"
 goto end
 
 :end
@@ -532,11 +543,15 @@ def render_apply_bat(
 
 
 def _write_bat(path: Path, text: str) -> None:
-    """按系统 ANSI 代码页写 .bat（中文系统=GBK）；写不了时退回 UTF-8 + chcp 65001。"""
+    """按系统 ANSI 代码页写 .bat（中文系统=GBK）；UTF-8 编码时在首行后补 chcp 65001。"""
     enc = locale.getpreferredencoding(False) or "utf-8"
     try:
         data = text.encode(enc)
     except (UnicodeEncodeError, LookupError):
+        enc = "utf-8"
+    # Python UTF-8 模式或 UTF-8 系统区域下首选编码就是 UTF-8；cmd 默认仍按 OEM 代码页解析，
+    # 不切到 65001 会把中文等非 ASCII 路径读成乱码，必须在 @echo off 后显式 chcp。
+    if enc.lower().replace("_", "-") in ("utf-8", "utf8") and "chcp 65001" not in text:
         text = text.replace("@echo off\r\n", "@echo off\r\nchcp 65001 >nul\r\n", 1)
         data = text.encode("utf-8")
     path.write_bytes(data)
@@ -550,6 +565,8 @@ def _redact(url: str) -> str:
         return "<invalid-url>"
     if sp.scheme.lower() in ("http", "https"):
         host = sp.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"  # IPv6 字面量必须保留方括号
         if sp.port:
             host += f":{sp.port}"
         return urllib.parse.urlunsplit((sp.scheme, host, sp.path, "", ""))
@@ -1811,9 +1828,10 @@ class AutoUpdater:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
                 # 不提前消费/删除上一轮 update_result.txt 与 backup：
                 # 新脚本成功写入结果时会覆盖结果文件；若脚本启动失败，仍保留上次结果给主程序展示。
-                # 使用绝对路径系统 cmd.exe，并在 System32 下运行，避免用户可写工作目录中的同名 exe/脚本劫持
+                # 使用绝对路径系统 cmd.exe，并在 System32 下运行，避免用户可写工作目录中的同名 exe/脚本劫持；
+                # 批处理路径用 /s + 双层引号传参，兼容用户名目录含空格 / & / () 的情况
                 subprocess.Popen(
-                    [_system_cmd_exe(), "/d", "/c", str(bat)],
+                    _apply_cmdline(bat),
                     cwd=str(_system32_dir()),
                     creationflags=flags,
                     close_fds=True,
