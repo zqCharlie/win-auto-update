@@ -65,7 +65,10 @@ _COPY_EXTRA_FILES = [
     "tests/test_init_and_publish.py",
 ]
 _GITIGNORE_MARKER = "# win-auto-update"
-_GITIGNORE_LINES = ["keys/", "*.key", "release/", "__pycache__/"]
+_GITIGNORE_LINES = [
+    "keys/", "*.key", "*.key.bak.*", ".env", ".env.*", "*.pem", "*.p12", "*.pfx",
+    "release/", "__pycache__/",
+]
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -329,8 +332,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install tools
@@ -360,7 +363,8 @@ per-file-ignores = {{ "tests/*.py" = ["E402"], "tools/*.py" = ["E402"] }}
 `{app}` 使用 `win-auto-update` 生成的 Ed25519 签名在线更新链路。
 
 - 客户端只信任 `{client_name}` 中 `TRUSTED_KEYS` 登记的公钥；
-- 私钥不要提交到仓库，发布时通过 `paths.sign_key` 或 `AUTOUPDATE_SIGN_KEY` 提供；CI 中放 GitHub Secret `UPDATE_SIGN_KEY`；
+- 私钥不要提交到仓库，发布时通过 `paths.sign_key` 或 `AUTOUPDATE_SIGN_KEY` 提供；CI 中放 GitHub Secret `UPDATE_SIGN_KEY`，workflow 仅在测试/构建完成后的发布阶段前恢复私钥并在结束时删除；
+- 发布 workflow 固定 action commit SHA 与 PyInstaller 版本；`make_release.py` 发现密钥/凭据文件会直接拒绝打包，`publish_release.py` 默认启用 `--fail-on-sensitive`；
 - 密钥轮换：先在新版本内置新旧两把公钥 -> 切换签名私钥 -> 下个版本移除旧公钥；
 - 发布配置见 `{config_name}`；客户端配置见 `{client_name}`；更新协议、抗回滚与回滚失败暂停说明见项目 `{guide_name}`。
 """

@@ -11,6 +11,8 @@
   GITEE_TOKEN   Gitee 私人令牌（projects / releases / contents 权限）
 
 所有仓库、URL、应用名、路径均来自配置文件（默认 autoupdate.json），不在代码里写死。
+构建时固定启用 --fail-on-sensitive：密钥/凭据文件始终拒绝，配置/数据文件默认拒绝；
+日志中的 URL 会脱敏 userinfo/query/fragment。
 """
 from __future__ import annotations
 
@@ -52,6 +54,22 @@ def _ensure_utf8_stdio() -> None:
                 reconfigure(encoding="utf-8", errors="replace")
             except (OSError, ValueError):
                 pass
+
+
+def _redact_url(url: str) -> str:
+    """日志中隐藏 URL 的 userinfo、query、fragment，避免泄露签名/访问 token。"""
+    try:
+        sp = urllib.parse.urlsplit(str(url))
+    except Exception:
+        return "<invalid-url>"
+    if sp.scheme.lower() in ("http", "https"):
+        host = sp.hostname or ""
+        if sp.port:
+            host += f":{sp.port}"
+        return urllib.parse.urlunsplit((sp.scheme, host, sp.path, "", ""))
+    if sp.scheme.lower() == "file":
+        return "file://" + sp.path
+    return urllib.parse.urlunsplit((sp.scheme, "", sp.path, "", "")) or "<invalid-url>"
 
 
 _RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
@@ -223,7 +241,7 @@ def _verify_manifest_url(url: str, manifest_path: Path, attempts: int = 5, delay
                 elif data.get("size") != local.get("size"):
                     last_err = "size 不一致"
                 else:
-                    print(f"[verify] {url} version={data.get('version')} sha256={str(data.get('sha256'))[:12]}...")
+                    print(f"[verify] {_redact_url(url)} version={data.get('version')} sha256={str(data.get('sha256'))[:12]}...")
                     return
             else:
                 last_err = f"HTTP {status}"
@@ -231,7 +249,7 @@ def _verify_manifest_url(url: str, manifest_path: Path, attempts: int = 5, delay
             last_err = str(exc)
         if attempt < attempts - 1:
             time.sleep(delay)
-    raise SystemExit(f"发布后回读校验失败 {url}: {last_err}")
+    raise SystemExit(f"发布后回读校验失败 {_redact_url(url)}: {last_err}")
 
 
 def _verify_github_release(repo: str, tag: str, manifest_path: Path, zip_path: Path, token: str) -> None:
@@ -501,14 +519,14 @@ def _fetch_online_version(source: dict, stype: str, branch: str, token: str | No
             raise SystemExit(f"GitHub 线上版本检查失败：Releases API HTTP {api_st}")
         return None
     if status != 200:
-        raise SystemExit(f"抓取线上 manifest 失败 {url}: HTTP {status}")
+        raise SystemExit(f"抓取线上 manifest 失败 {_redact_url(url)}: HTTP {status}")
     try:
         data = json.loads(body.decode("utf-8-sig"))
         v = str(data.get("version") or "").strip()
     except Exception as exc:
-        raise SystemExit(f"线上 manifest 解析失败 {url}: {exc}") from exc
+        raise SystemExit(f"线上 manifest 解析失败 {_redact_url(url)}: {exc}") from exc
     if not VERSION_RE_OK(v):
-        raise SystemExit(f"线上 manifest version 不合法 {url}: {v!r}")
+        raise SystemExit(f"线上 manifest version 不合法 {_redact_url(url)}: {v!r}")
     return v
 
 
@@ -1101,6 +1119,7 @@ def main(argv: list | None = None) -> int:
             "--platform", platform,
             "--manifest-name", manifest_name,
             "--notes", build_notes,
+            "--fail-on-sensitive",
         ]
         if expires:
             build_args += ["--expires", expires]

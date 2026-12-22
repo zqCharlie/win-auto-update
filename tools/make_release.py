@@ -73,7 +73,18 @@ _PLATFORM_RE = PLATFORM_RE
 _EXCLUDE_DIRS = {"__pycache__", ".git", ".idea", ".vscode"}
 _EXCLUDE_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 _EXCLUDE_SUFFIXES = {".pdb", ".log", ".tmp", ".pyc", ".pyo"}
-_WARN_SUFFIXES = {".json", ".ini", ".yaml", ".yml", ".db", ".sqlite", ".cfg", ".conf", ".toml"}
+_WARN_SUFFIXES = {".json", ".ini", ".yaml", ".yml", ".db", ".sqlite", ".sqlite3", ".cfg", ".conf", ".toml"}
+# 密钥/凭据类文件绝不进入公开更新包（无论是否启用 --fail-on-sensitive）
+_SECRET_SUFFIXES = {
+    ".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk",
+}
+_SECRET_NAMES = {
+    ".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa.pub", "id_dsa.pub",
+    "id_ecdsa.pub", "id_ed25519.pub", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+    "credentials", "credentials.json", "secrets", "secrets.json", "token", "token.txt",
+}
+_SECRET_DIRS = {"keys", ".ssh", ".aws", ".gnupg", ".kube"}
+_SECRET_NAME_TOKENS = ("private_key", "private-key", "secret_key", "signing_key", "signing-key")
 
 
 def sha256_of(path: Path) -> str:
@@ -134,7 +145,28 @@ def _should_exclude(rel: Path, patterns: list) -> bool:
     return False
 
 
+def _secret_kind(rel: Path) -> str | None:
+    """识别不应进入公开更新包的密钥/凭据文件；返回命中示例名，未命中返回 None。"""
+    name = rel.name.lower()
+    parts = [p.lower() for p in rel.parts[:-1]]
+    if any(part in _SECRET_DIRS for part in parts):
+        return rel.as_posix()
+    if ".key.bak." in name or ".pem.bak." in name:
+        return rel.as_posix()
+    if name in _SECRET_NAMES or name.startswith(".env"):
+        return name
+    if rel.suffix.lower() in _SECRET_SUFFIXES or rel.suffix.lower() == ".env":
+        return name
+    if any(tok in name for tok in _SECRET_NAME_TOKENS):
+        return name
+    return None
+
+
 def _warn_sensitive_file(rel: Path, warned: set, fail_on_sensitive: bool = False) -> None:
+    secret = _secret_kind(rel)
+    if secret is not None:
+        msg = f"更新包内包含疑似私钥/密钥/凭据文件: {rel.as_posix()}，拒绝打包"
+        raise SystemExit(f"[error] {msg}（密钥类文件不允许进入更新包）")
     suffix = rel.suffix.lower()
     if suffix in _WARN_SUFFIXES and suffix not in warned:
         warned.add(suffix)
@@ -402,7 +434,7 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--sign-key", default=None, help="Ed25519 私钥种子文件（可来自配置）")
     ap.add_argument("--exclude", action="append", default=[], help="额外排除的 glob 模式（可多次指定）")
     ap.add_argument("--fail-on-sensitive", action="store_true",
-                    help="更新包内出现疑似配置/数据文件时直接失败（默认仅告警）")
+                    help="更新包内出现疑似配置/数据文件时直接失败（默认仅告警）；密钥/凭据文件始终拒绝")
     ap.add_argument("--republish", action="store_true", help="允许覆盖同版本旧 manifest（仅等于现有版本；不含降级）")
     ap.add_argument("--allow-downgrade", action="store_true", help="显式允许生成低于现有 manifest 的版本（危险，会回退最新清单）")
     ap.add_argument("--force", action="store_true", help="已弃用：等同 --republish，仅允许同版本重发，不再允许降级")

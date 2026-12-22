@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,6 +33,34 @@ def _ensure_utf8_stdio() -> None:
                 reconfigure(encoding="utf-8", errors="replace")
             except (OSError, ValueError):
                 pass
+
+
+def restrict_key_permissions(path: Path) -> bool:
+    """尽力限制私钥文件仅当前用户可读写：POSIX 用 chmod 0600，Windows 用 icacls 收紧 ACL。"""
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+            return True
+        except OSError:
+            return False
+    user = os.environ.get("USERNAME") or getpass.getuser()
+    if not user:
+        return False
+    try:
+        proc = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _secure_or_warn(path: Path, label: str) -> bool:
+    ok = restrict_key_permissions(path)
+    if not ok:
+        print(f"[warn] 无法自动收紧{label}权限: {path}；请手动设置为仅当前用户可读写")
+    return ok
 
 
 def main(argv: list | None = None) -> int:
@@ -54,7 +84,7 @@ def main(argv: list | None = None) -> int:
         try:
             import shutil
             shutil.copy2(out, backup)
-            os.chmod(backup, 0o600)
+            _secure_or_warn(backup, "旧私钥备份")
         except OSError as exc:
             raise SystemExit(f"覆盖前备份旧私钥失败: {exc}") from exc
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
@@ -62,21 +92,15 @@ def main(argv: list | None = None) -> int:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(seed.hex() + "\n")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        _secure_or_warn(tmp, "私钥临时文件")
         os.replace(tmp, out)
-        try:
-            os.chmod(out, 0o600)
-        except OSError:
-            pass
+        _secure_or_warn(out, "私钥")
     finally:
         try:
             tmp.unlink()
         except OSError:
             pass
-    print(f"[ok] 私钥已写入: {out}（权限仅本人可读写；请妥善保管，不要提交到仓库）")
+    print(f"[ok] 私钥已写入: {out}（已限制为当前用户访问；请妥善保管，不要提交到仓库）")
     if backup is not None:
         print(f"[warn] 覆盖前旧私钥已备份到: {backup}（请离线妥善保管，旧公钥签名的客户端仍需对应私钥做兼容发布）")
     print(f"key_id: {kid}")

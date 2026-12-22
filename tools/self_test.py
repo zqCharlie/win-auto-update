@@ -54,7 +54,7 @@ def main() -> int:
         dist = tmp / "dist"
         dist.mkdir()
         (dist / "MyApp.exe").write_bytes(b"MZ" + b"dummy-exe-" + os.urandom(32))
-        (dist / "config.json").write_text("{}", encoding="utf-8")
+        (dist / "readme.txt").write_text("fixture", encoding="utf-8")
 
         out = tmp / "release"
         rc = make_release.main([
