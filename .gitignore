@@ -17,6 +17,12 @@ release_gitee/
 # 密钥绝对不要提交（用 tools/keygen.py 生成）
 keys/
 *.key
+*.key.bak.*
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
 
 # 虚拟环境 / 编辑器 / 系统文件
 .venv/

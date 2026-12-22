@@ -1,6 +1,6 @@
 [project]
 name = "win-auto-update"
-version = "1.4.5"
+version = "1.4.6"
 description = "无服务器 Windows exe 自动在线更新（Python 标准库 + PyInstaller），支持 Ed25519 签名 manifest 与多数据源"
 readme = "README.md"
 requires-python = ">=3.10"

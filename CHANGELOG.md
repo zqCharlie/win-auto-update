@@ -2,6 +2,18 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.4.6] - 2026-12-22
+
+安全审计整改（覆盖密钥泄漏、发布日志凭据、提权边界、workflow 供应链与 Ed25519 公钥校验）：
+
+- **发布打包密钥/凭据强制拒绝**：`make_release.py` 识别 `keys/`、`*.key`、`*.pem`、`*.p12`、`*.pfx`、`*.jks`、`*.kdbx`、`.env*`、`id_rsa`/`id_ed25519` 等密钥类文件及 `.key.bak.*` 备份，无论是否加 `--fail-on-sensitive` 都直接拒绝打包；`publish_release.py` 构建参数固定传入 `--fail-on-sensitive`，同时对配置/数据文件（`.json/.ini/.yaml/.db` 等）默认硬拒绝；修复 `SECURITY.md`/README 与实现不一致。
+- **发布日志 URL 脱敏**：`publish_release._verify_manifest_url` / `_fetch_online_version` 的成功与失败输出统一使用 `_redact_url`，去除 userinfo/query/fragment，避免静态源签名参数、SAS token 等进入 CI/终端日志。
+- **提权与命令劫持防护**：`AutoUpdater` 默认拒绝以管理员/elevated 进程执行自更新（新增 `allow_elevated_install=False` 显式开关及说明）；Windows 安装脚本改用绝对路径 `%SystemRoot%\System32\cmd.exe` 并在 `System32` 目录启动，避免用户可写工作目录里的同名 `cmd.exe`/工具被劫持。
+- **workflow 供应链与私钥暴露窗口**：CI/mirror/publish workflow 固定 `actions/checkout`、`actions/setup-python`、`actions/upload-artifact` 到 commit SHA，发布示例固定 PyInstaller/pip 版本；签名私钥恢复步骤后移到测试、构建和 dry-run 之后，仅在正式发布前恢复并在 `always()` 删除。
+- **密钥文件卫生**：`keygen.py` 输出/备份增加当前用户 ACL 收紧（Windows 使用 `icacls`，失败明确告警）；`.gitignore` 与脚手架忽略 `*.key.bak.*`、`.env*`、`*.pem`、`*.p12`、`*.pfx`。
+- **Ed25519 低阶公钥拒绝**：验签与 `trusted_keys` 构造期拒绝恒等点及阶 2/4/8 低阶公钥，避免异常公钥导致非预期验签。
+- **测试与文档**：新增密钥打包拒绝、URL 脱敏、workflow 固定版本/私钥后置、低阶公钥、提权拒绝与绝对 cmd 断言；更新 README/SKILL/SECURITY/docs/技术方案与验收清单。
+
 ## [1.4.5] - 2026-12-21
 
 修复复查报告 Q1（P0）：自动更新 `robocopy /PURGE` 会删除安装目录里的非程序文件，且更新成功后备份一起清除。

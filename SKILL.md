@@ -54,7 +54,7 @@ python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1
   --sign-key keys/update_private.key          # 需要 CI/工程骨架时追加 --with-ci
 ```
 
-生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量，含 `STATE_CHANNEL` 与 `BACKUP_KEEP_COUNT`）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`release/`、`dist/`、`*.spec`、`__pycache__/`（`--config-prefix` 时忽略实际 `release-<prefix>/`）；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。`--with-ci` 额外生成 `.github/workflows/publish-release.yml`（使用 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量，`--config-prefix beta` 时自动替换为 `autoupdate-beta.json` / `autoupdate_config_beta.py`；`bump_version.py` 与 `publish_release.py` 调用都带 `--config "$env:CONFIG_JSON"`；`notes` 空值不传 `--notes` 以保留旧说明）、`.github/workflows/ci.yml`（Python 3.11 + 3.12，ruff + coverage `--fail-under=80` + self_test），从 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复私钥并在结束时清理。
+生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量，含 `STATE_CHANNEL` 与 `BACKUP_KEEP_COUNT`）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`*.key.bak.*`、`.env*`、`*.pem`、`*.p12`、`*.pfx`、`release/`、`dist/`、`*.spec`、`__pycache__/`（`--config-prefix` 时忽略实际 `release-<prefix>/`）；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。`--with-ci` 额外生成 `.github/workflows/publish-release.yml`（使用 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量，`--config-prefix beta` 时自动替换为 `autoupdate-beta.json` / `autoupdate_config_beta.py`；`bump_version.py` 与 `publish_release.py` 调用都带 `--config "$env:CONFIG_JSON"`；`notes` 空值不传 `--notes` 以保留旧说明）、`.github/workflows/ci.yml`（Python 3.11 + 3.12，ruff + coverage `--fail-under=80` + self_test），在测试/构建/dry-run 完成后才从 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复私钥并在结束时清理；workflow action 固定 commit SHA、PyInstaller/pip 固定版本。
 `--sign-key` 存在时会自动读取私钥种子推导 `key_id` 和公钥并写入客户端配置；若私钥在目标目录外，配置只写相对路径 `keys/update_private.key`，发布时用环境变量 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。
 beta 通道用 `--config-prefix beta` 生成独立文件；GitHub `releases/latest` 不包含 prerelease，beta 优先用 Gitee/static 或独立清单地址。
 
@@ -135,11 +135,11 @@ python tools/publish_release.py --version 1.0.0 --notes "首个版本"
 - 所有项目身份/路径/仓库/URL 写入 `autoupdate.json` 与 `autoupdate_config.py`，不要写死进 `updater/app_updater.py`。
 - 发版必须用 `bump_version.py` 同步配置与客户端版本；`publish_release.py` 会拒绝版本不一致（客户端也有循环自更新兜底）。
 - 更新覆盖使用 `robocopy /E /IS`（不使用 `/PURGE`），保留安装目录内不在更新包中的文件；仅失败回滚用 `/PURGE` 恢复备份精确状态。成功后按 `backup_keep_count` 保留最近备份并清理更旧备份，`install_halt`/未消费结果引用的备份受保护。
-- 开发态禁止安装替换：库内已检查 `sys.frozen` 与 staging 必须位于更新器工作目录内；活动 `apply_update_*.lock`（24h 内）存在时 `install()` 与 `cleanup()` 都会拒绝/跳过，`install()` 用 `O_CREAT|O_EXCL` 原子创建自己的锁（pid/时间），并发安装只有一个能成功。
+- 开发态禁止安装替换：库内已检查 `sys.frozen` 与 staging 必须位于更新器工作目录内；默认拒绝管理员/elevated 进程执行自更新（`allow_elevated_install=False`，显式开启前须自行确保工作目录 ACL 仅当前用户可写）；Windows 通过绝对路径 `%SystemRoot%\System32\cmd.exe` 且在 `System32` 启动批处理；活动 `apply_update_*.lock`（24h 内）存在时 `install()` 与 `cleanup()` 都会拒绝/跳过，`install()` 用 `O_CREAT|O_EXCL` 原子创建自己的锁（pid/时间），并发安装只有一个能成功。
 - GitHub 是唯一事实源，Gitee 只是镜像：Issue/PR 提交 GitHub；不要直接向 Gitee 推送分支或改写 tag。
 - 降级与抗回滚：`bump_version.py` / `publish_release.py` 默认拒绝降级，线上版本更高也拒绝（`--allow-downgrade` 仅人工应急）；客户端只按已安装并消费的 `installed_version` / `installed_published_at` 硬拒绝回退 manifest（`highest_seen_*` 仅提示；`allow_rollback=True` 人工应急且不降低水位，确认后可 `reset_rollback_state()`），`expires` 过期直接拒绝；`rollback_failed` 消费后会持久化 `install_halt` 并暂停新更新，必须人工恢复后调用 `clear_install_halt()`。
 - 模板升级会按 meta 选项（`include_tests`/`include_ci`）补齐新测试/脚手架；不要删改 `.autoupdate-template.json`，升级时本地改过的文件默认保留并报冲突。渠道名、应用名、manifest 文件名均不得使用 Windows 保留名（CON/NUL 等）或尾随 `.-`；manifest 文件名只允许 `[A-Za-z0-9._-]+\.json`（拒绝空格与非法字符），`channel` 入口统一小写归一；未 frozen 的开发态必须显式传入 `exe_name='YourApp.exe'`。
-- `keygen.py --force` 覆盖前会备份旧私钥（`.bak.<时间戳>`，0600）；`bump_version.py` 同步 `autoupdate.json`、客户端配置与 `pyproject.toml`，支持 `--dry-run/--check`，tag 创建失败会回滚文件；`make_release.py --fail-on-sensitive` 拒绝把疑似配置/密钥文件打进更新包。
+- `keygen.py --force` 覆盖前会备份旧私钥（`.bak.<时间戳>`，POSIX 0600；Windows 用 `icacls` 收紧 ACL，失败告警）；`bump_version.py` 同步 `autoupdate.json`、客户端配置与 `pyproject.toml`，支持 `--dry-run/--check`，tag 创建失败会回滚文件；`make_release.py` 对密钥/凭据文件（`keys/`、`*.key`、`*.pem`、`.env*`、`id_rsa` 等）无条件拒绝打包，`publish_release.py` 默认启用 `--fail-on-sensitive` 并脱敏日志 URL。
 - `autoupdate.json` 可提交；`keys/`、`*.key`、真实 token 绝不提交。发布到外部用户前给 exe 做 Authenticode 签名，并通过 `exe_verifier` 校验。
 - 远程更新源只允许 HTTPS；`http`/本地路径需显式开启不安全选项且仅限本地测试。
 - Gitee 社区版单个附件 ≤ 100MB；超出请改用静态源/Release 分卷或 GitHub。

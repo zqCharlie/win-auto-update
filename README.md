@@ -10,12 +10,12 @@ Windows exe 自动在线更新（无服务器 · Python 3.10+ / PyInstaller）�
 
 - **manifest 默认必须带 Ed25519 签名**：客户端需配置 `trusted_keys = {"<key_id>": "<公钥>"}`，未签名 / 被篡改 / 未知 `key_id` 的 manifest 会被拒绝。`allow_unsigned=True` 仅限本地测试。
 - **远程更新源默认只允许 https**；`http` 需显式 `allow_insecure_http=True`，`file://`、UNC、本地盘符需显式 `allow_local_sources=True`。
-- **安装目录必须在用户可写位置**（推荐 `%LOCALAPPDATA%\Programs\<App>`），不要装进 `Program Files`。更新覆盖只覆盖更新包内同名文件，**不会删除安装目录里不在更新包内的文件**；但用户数据仍建议放 `%APPDATA%` / `%LOCALAPPDATA%` 下自己的子目录，避免与更新包同路径而被覆盖。
+- **安装目录必须在用户可写位置**（推荐 `%LOCALAPPDATA%\Programs\<App>`），不要装进 `Program Files`；默认拒绝以管理员/elevated 身份执行自更新（如确需提权运行，须显式传 `allow_elevated_install=True` 并自行确保工作目录 ACL 仅当前用户可写）。更新覆盖只覆盖更新包内同名文件，**不会删除安装目录里不在更新包内的文件**；但用户数据仍建议放 `%APPDATA%` / `%LOCALAPPDATA%` 下自己的子目录，避免与更新包同路径而被覆盖。
 - 替换过程先备份、失败自动回滚；**更新成功默认保留最近 3 份整目录备份**（`backup_keep_count=1..50`），仅自动清理更旧备份，`install_halt` 与未消费结果引用的备份始终保留。结果写入 `update_result.txt`（含 `status=rollback_failed` / `wait_timeout` 等），请在新版本启动时调用 `consume_update_result()` 读取并提示用户。`rollback_failed` 被消费后会持久化 `install_halt` 到 `state.json`，后续 `install()` 仍拒绝新更新，人工恢复安装目录后必须显式调用 `clear_install_halt()` 才解除；`rolled_back` 会按备份恢复并重启旧版。
 - 面向外部用户分发前，请为 exe 做 Authenticode 代码签名，并通过 `AutoUpdater(..., exe_verifier=...)` 校验签名者；杀毒软件可能拦截自动替换自身 exe。
 - **抗回滚/冻结保护**：manifest 可选 `expires`（UTC ISO8601，过期即拒绝）与 `published_at`（UTC）；客户端以**已成功安装并消费**的 `installed_version` / `installed_published_at` 作为硬拒绝基线（`highest_seen_*` 仅作日志提示，不阻断正常更新），按 `channel` 隔离工作目录与 `state.json`；人工应急可构造 `AutoUpdater(..., allow_rollback=True)`（不降低水位）或在确认后调用 `reset_rollback_state()`。`expires` 只缓解冻结攻击，无法替代短周期检查与密钥保护。
 - 预发布版本按 SemVer 2.0 比较：`1.2.0-beta.1 < 1.2.0-beta.2 < 1.2.0`；`app_name` / `channel` / manifest 文件名统一拒绝 Windows 保留名（`CON`、`NUL` 等）、尾随点/连字符、路径分隔符与空格；`app_name` 仅允许字母数字与 `._-`（1–64 位），manifest 文件名仅允许 `[A-Za-z0-9._-]+.json`；`channel` 入口统一小写归一（`Stable` 与 `stable` 等价）。
-- 私钥不要提交到仓库：用 `tools/keygen.py` 生成后离线保存或放 CI Secret。
+- 私钥不要提交到仓库：用 `tools/keygen.py` 生成后离线保存或放 CI Secret；`keygen.py` 会尽量收紧权限（Windows 使用 `icacls`），`*.key.bak.*`、`.env*`、`*.pem` 等已纳入 `.gitignore`；`make_release.py` 发现密钥/凭据文件会直接拒绝打包。
 
 更多安全模型与漏洞报告方式见 [SECURITY.md](SECURITY.md)。
 
@@ -44,7 +44,7 @@ python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1
 # 需要同时生成 CI / publish-release workflow / pyproject.toml / SECURITY.md / README.md 骨架时加 --with-ci
 ```
 
-生成：`autoupdate.json`（发布配置：应用名/exe/路径/更新源，含 `template_version`）、`autoupdate_config.py`（客户端常量，已含 `MANIFEST_URLS`、`STATE_CHANNEL="stable"`、`BACKUP_KEEP_COUNT=3` 与自动推导的 `TRUSTED_KEYS`）、`AUTOUPDATE.md`（本项目接入说明）、`.autoupdate-template.json`（模板版本与文件哈希，用于后续升级）；同时复制 `updater/app_updater.py`、`tools/*`、`examples/` 与回归测试到目标工程，并在 `.gitignore` 追加 `keys/`、`*.key`、`release/`、`dist/`、`*.spec`、`__pycache__/`。若 `--sign-key` 在目标目录外，配置只写约定相对路径 `keys/update_private.key`，发布时用 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。`--with-ci` 会额外生成 `.github/workflows/publish-release.yml`，并从 `UPDATE_SIGN_KEY` secret 恢复签名私钥（支持 64 位 hex 或 base64 32 字节，结束自动清理临时文件）。
+生成：`autoupdate.json`（发布配置：应用名/exe/路径/更新源，含 `template_version`）、`autoupdate_config.py`（客户端常量，已含 `MANIFEST_URLS`、`STATE_CHANNEL="stable"`、`BACKUP_KEEP_COUNT=3` 与自动推导的 `TRUSTED_KEYS`）、`AUTOUPDATE.md`（本项目接入说明）、`.autoupdate-template.json`（模板版本与文件哈希，用于后续升级）；同时复制 `updater/app_updater.py`、`tools/*`、`examples/` 与回归测试到目标工程，并在 `.gitignore` 追加 `keys/`、`*.key`、`*.key.bak.*`、`.env*`、`*.pem`、`*.p12`、`*.pfx`、`release/`、`dist/`、`*.spec`、`__pycache__/`。若 `--sign-key` 在目标目录外，配置只写约定相对路径 `keys/update_private.key`，发布时用 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。`--with-ci` 会额外生成 `.github/workflows/publish-release.yml`：测试、构建与 dry-run 完成后才从 `UPDATE_SIGN_KEY` secret 恢复签名私钥（支持 64 位 hex 或 base64 32 字节），发布结束自动清理临时文件；workflow action 固定 commit SHA、PyInstaller/pip 固定版本。
 
 3. 客户端接入（完整线程安全 Tkinter 示例见 `examples/main_with_autoupdate.py`）：
 
@@ -94,15 +94,15 @@ python tools/publish_release.py --version 1.0.0 --notes "修复若干问题"
 - `gitee-release`：用 `GITEE_TOKEN` 创建 Release、上传 zip 附件，并把 manifest 提交到 `update/latest.json`（raw 可读）；每次发布会向目标分支提交一条 `chore: 更新 ... 更新清单` 提交（预期行为，可用 source `branch` 指向独立分支隔离）；
 - `static`：只生成产物并打印手动上传提示（OSS/COS/自建静态站点）；加 `--verify-static` 时回读 `manifest_url` 校验 version/sha256/size，否则标记 manual 提示手工校验。
 
-发布命令支持 `--expires <UTC时间>`（必须晚于当前时间 1 小时以上且晚于 `published_at`）；`--notes` 未传时保留已有 Release 说明，显式 `--notes ""` 才清空；`make_release.py --fail-on-sensitive` 遇到疑似配置/密钥文件直接失败。
+发布命令支持 `--expires <UTC时间>`（必须晚于当前时间 1 小时以上且晚于 `published_at`）；`--notes` 未传时保留已有 Release 说明，显式 `--notes ""` 才清空；`make_release.py` 遇到密钥/凭据文件（`keys/`、`*.key`、`*.pem`、`.env*`、`id_rsa` 等）无条件拒绝打包，`publish_release.py` 默认启用 `--fail-on-sensitive` 同时拒绝疑似配置/数据文件；发布日志 URL 已脱敏 query/userinfo。
 
 发布前会校验版本一致性（不一致直接拒绝并提示先跑 `bump_version.py`），并抓取各源**线上 manifest 版本**做单调性检查：线上更高版本默认拒绝，`--republish`/同版本仅允许等于，`--allow-downgrade` 才放行；线上抓取失败默认失败（离线环境可显式 `--offline-check`）。**GitHub 有 token 时按 manifest 附件归属通道**：分页枚举全部 Release，只纳入存在同名 manifest 附件的 Release（纯源码 tag Release 忽略、不回退 tag）；稳定清单 `latest.json` 跳过 prerelease 或预发布 tag，`latest-beta.json` 只看同名附件，因此发布 stable 1.4.4 不会被 1.5.0-beta.1 拦截。同版本重发自动按 `--republish` 处理（dry-run 后直接正式发布不会失败），更低版本默认拒绝；`bump_version.py` 同样默认拒绝降级，需显式 `--allow-downgrade`。所有选中源在构建前统一预检（名称唯一/type/参数/out 冲突，`zip_url_base` 模板占位符与 http(s) 校验、`--expires` 格式与时间窗口、`--min-version` 格式且不得高于发布版本——全部复用 `make_release.py` 的共享校验函数，失败时 `release/` 下零新文件）。正式发布后按源回读校验：GitHub 查 Release API 附件（有 asset id 时下载比对字节，兼容 prerelease/回填旧版本，附件列表分页），Gitee 查 Contents API 内容并校验 Release zip 附件大小，static 仅在 `--verify-static` 时回读 `manifest_url`（`--no-verify` 可跳过）；Gitee 已有 Release 会尽力同步说明/预发布标记，替换附件失败会尝试恢复旧包（最多 2 次），恢复失败或 zip 成功但 manifest 上传/提交失败会明确提示“需立即重试同版本发布”；Gitee manifest 提交遇到 409/422 会刷新最新 sha 重试一次。多源结果末尾汇总，全部源被跳过（没有任何源完成发布）也返回非零并提示 `--source <name>` 补发。幂等 HTTP 请求（GET/DELETE/PUT）对 429/5xx/网络错误自动指数退避+抖动重试并尊重 `Retry-After`（支持秒数与 HTTP-date），POST 不重试；manifest URL 回读外层 5 次重试与内部请求重试不叠加。`--skip-missing-tokens` 与 `--dry-run` 不发起线上检查。
 
-5. 本地端到端自测（无需外网 / 真实 exe）：`python tools/self_test.py`（覆盖 `UpdateSession` 与临时目录 `publish_release --dry-run`）；单元测试：`python -m unittest discover -s tests -v`（当前 164 项：161 通过、3 项 Windows-only 跳过）；静态检查：`ruff check .`；CI 启用 `coverage` 且门槛 `--fail-under=80`。
+5. 本地端到端自测（无需外网 / 真实 exe）：`python tools/self_test.py`（覆盖 `UpdateSession` 与临时目录 `publish_release --dry-run`）；单元测试：`python -m unittest discover -s tests -v`（当前 174 项：171 通过、3 项 Windows-only 跳过）；静态检查：`ruff check .`；CI 启用 `coverage` 且门槛 `--fail-under=80`。
 
 6. 升级已接入工程的模板文件（默认不覆盖本地改过的文件）：`python tools/init_project.py --target . --upgrade`；本地有改动时加 `--force` 表示保留本地修改并继续升级其他未改文件，只有明确要覆盖本地修改时才加 `--overwrite-local`；只看计划加 `--print-only`（有本地冲突时也会打印“将更新/将保留本地修改”的完整计划并 exit 0，不写文件）。模板元数据记录 `schema_version`、`config_name`、`client_name`、`guide_name` 与初始化选项（`include_tests` / `include_ci`），升级会按选项补齐新版本新增的测试与脚手架并保持多通道文件名（老元数据缺少 options 时自动推断）。
 
-> 自动发布工作流（`examples/workflows/publish-release.yml`）已加并发保护，只允许在分支上 dispatch；配置文件名通过 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量传入（`init_project --with-ci --config-prefix beta` 会自动替换为 beta 文件名，校验/同步版本/提交/发布均带 `--config "$env:CONFIG_JSON"`）；先校验输入版本大于当前配置版本；从仓库 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复签名私钥到临时文件并通过 `AUTOUPDATE_SIGN_KEY` 传给发布脚本，结束后 `always()` 清理；**`notes` 留空时不传 `--notes`**（保留线上已有 Release 说明），填写才覆盖；版本提交连同 `pyproject.toml` 一起提交并推送分支，**发布与回读校验成功后才创建/校验 tag**（已存在 tag 只校验指向、不 force 移动）；发布后显式 `gh workflow run mirror-gitee.yml`（可配 `MIRROR_TOKEN`）。
+> 自动发布工作流（`examples/workflows/publish-release.yml`）已加并发保护，只允许在分支上 dispatch；配置文件名通过 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量传入（`init_project --with-ci --config-prefix beta` 会自动替换为 beta 文件名，校验/同步版本/提交/发布均带 `--config "$env:CONFIG_JSON"`）；先校验输入版本大于当前配置版本；在测试/构建/dry-run 完成后才从仓库 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复签名私钥到临时文件并通过 `AUTOUPDATE_SIGN_KEY` 传给发布脚本，结束后 `always()` 清理；workflow 固定 action SHA 与 PyInstaller 版本；**`notes` 留空时不传 `--notes`**（保留线上已有 Release 说明），填写才覆盖；版本提交连同 `pyproject.toml` 一起提交并推送分支，**发布与回读校验成功后才创建/校验 tag**（已存在 tag 只校验指向、不 force 移动）；发布后显式 `gh workflow run mirror-gitee.yml`（可配 `MIRROR_TOKEN`）。
 
 > beta 通道提示：GitHub 的 `releases/latest` 只指向非 prerelease，beta 版本请使用 Gitee/static 源或独立清单地址；可用 `init_project.py --config-prefix beta` 生成 `autoupdate-beta.json` / `autoupdate_config_beta.py` / `AUTOUPDATE_BETA.md`，默认派生 `latest-beta.json`、`release-beta` 与客户端 `STATE_CHANNEL="beta"`，避免覆盖稳定通道配置并隔离本机状态；`--with-ci` 生成的 workflow 也会引用 beta 文件名。
 
