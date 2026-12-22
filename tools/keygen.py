@@ -88,19 +88,21 @@ def main(argv: list | None = None) -> int:
         except OSError as exc:
             raise SystemExit(f"覆盖前备份旧私钥失败: {exc}") from exc
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    secured = True
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(seed.hex() + "\n")
         _secure_or_warn(tmp, "私钥临时文件")
         os.replace(tmp, out)
-        _secure_or_warn(out, "私钥")
+        secured = _secure_or_warn(out, "私钥")
     finally:
         try:
             tmp.unlink()
         except OSError:
             pass
-    print(f"[ok] 私钥已写入: {out}（已限制为当前用户访问；请妥善保管，不要提交到仓库）")
+    perm_hint = "已限制为当前用户访问" if secured else "权限未能自动收紧，请手动设置仅当前用户可读写"
+    print(f"[ok] 私钥已写入: {out}（{perm_hint}；请妥善保管，不要提交到仓库）")
     if backup is not None:
         print(f"[warn] 覆盖前旧私钥已备份到: {backup}（请离线妥善保管，旧公钥签名的客户端仍需对应私钥做兼容发布）")
     print(f"key_id: {kid}")

@@ -60,6 +60,7 @@ def main() -> int:
         rc = make_release.main([
             "--app", "MyApp",
             "--version", "1.2.0",
+            "--exe", "MyApp.exe",   # 显式指定：避免在已初始化工程根目录运行时误读 autoupdate.json 的 app.exe
             "--src", str(dist),
             "--out", str(out),
             "--sign-key", str(keys_dir / "update_private.key"),

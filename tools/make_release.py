@@ -285,7 +285,13 @@ def build_manifest(args, zip_path: Path, exe_name: str) -> dict:
         if sp.scheme.lower() == "http":
             print(f"[warn] --url-base 使用明文 http://（{url_base}）；客户端默认拒绝明文 HTTP 下载，请改用 https://")
         quoted = urllib.parse.quote(zip_name, safe="")
-        zip_url = f"{url_base.rstrip('/')}/{quoted}"
+        base_clean = url_base.rstrip("/")
+        last_seg = urllib.parse.unquote(urllib.parse.urlsplit(base_clean).path.rsplit("/", 1)[-1])
+        if last_seg == zip_name:
+            # 模板里已用 {name} 或显式写出 zip 文件名（如 .../downloads/{version}/{name}），本身就是完整地址
+            zip_url = base_clean
+        else:
+            zip_url = f"{base_clean}/{quoted}"
     else:
         zip_url = zip_name
 

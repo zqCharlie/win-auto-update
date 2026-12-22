@@ -64,6 +64,8 @@ def _redact_url(url: str) -> str:
         return "<invalid-url>"
     if sp.scheme.lower() in ("http", "https"):
         host = sp.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"  # IPv6 字面量保留方括号
         if sp.port:
             host += f":{sp.port}"
         return urllib.parse.urlunsplit((sp.scheme, host, sp.path, "", ""))
@@ -104,11 +106,11 @@ def _http_request(method: str, url: str, *, headers: dict | None = None,
                   retries: int | None = None) -> tuple[int, bytes]:
     """HTTP 请求：对 GET/HEAD/DELETE/PUT 的 429/5xx/网络错误指数退避 + 抖动重试，尊重 Retry-After。
 
-    非幂等 POST（创建 Release 等）不自动重试，避免重复创建；错误信息只保留脱敏 URL（去 query）。
+    非幂等 POST（创建 Release 等）不自动重试，避免重复创建；错误信息统一用脱敏 URL（去 userinfo/query/fragment）。
     """
     upper = method.upper()
     attempts = (3 if retries is None else max(1, int(retries))) if upper in _RETRYABLE_METHODS else 1
-    redacted = url.split("?", 1)[0]
+    redacted = _redact_url(url)
     last_err = ""
     for attempt in range(attempts):
         req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
@@ -305,6 +307,8 @@ def _gitee_contents_get(repo: str, rel_path: str, token: str, params: dict | Non
             return status, body, variant
         if idx == 0 and status not in (404, 405):
             return status, body, variant
+        # idx > 0：只有非 404/405 且 < 500 的错误才覆盖第一路由的结果；
+        # 5xx 回落为第一路由（第一路由 404 时按未发布继续，未发布时第二路由 500 不阻断发布）
         if idx > 0 and status not in (404, 405) and status < 500:
             return status, body, variant
     assert first is not None
@@ -864,7 +868,7 @@ def _resolve_path(base: Path, value) -> Path | None:
 
 
 def _norm_sources(selected: list[str] | None, sources: list[dict]) -> list[dict]:
-    names = [s.get("name") for s in sources]
+    names = [s.get("name") for s in sources if isinstance(s, dict)]
     if not selected:
         return sources
     wanted = []
@@ -939,7 +943,13 @@ def main(argv: list | None = None) -> int:
     sources = cfg.get("sources")
     if not isinstance(sources, list) or not sources:
         raise SystemExit("配置缺少 sources 列表（可参考 autoupdate.example.json）")
+    if not all(isinstance(s, dict) for s in sources):
+        raise SystemExit("sources 中每一项必须是对象")
     selected_sources = _norm_sources(args.source, sources)
+    if not selected_sources:
+        raise SystemExit(
+            f"--source 未选择任何有效源: {args.source!r}；可选: {[s.get('name') for s in sources]} 或 all"
+        )
 
     # 应用名/版本等统一校验
     app_name = mr._validate_name(str(cfg_app.get("name") or ""), mr._APP_RE, "app.name")

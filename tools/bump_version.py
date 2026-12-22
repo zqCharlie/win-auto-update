@@ -92,7 +92,9 @@ def _render_pyproject_version(text: str, version: str) -> str | None:
     if len(hits) != 1:
         raise SystemExit("pyproject.toml 的 [project] 段内存在多个 version 字段，无法安全同步")
     idx, m = hits[0]
-    lines[idx] = f"{m.group(1)}{m.group(2)}{version}{m.group(2)}\n"
+    # 只替换引号内的版本值，保留行尾注释与原有换行符（CRLF/LF）
+    line = lines[idx]
+    lines[idx] = f"{m.group(1)}{m.group(2)}{version}{m.group(2)}{line[m.end():]}"
     return "".join(lines)
 
 
