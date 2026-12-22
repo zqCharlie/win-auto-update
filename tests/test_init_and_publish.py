@@ -71,7 +71,8 @@ class InitProjectReuseTests(unittest.TestCase):
         ):
             self.assertTrue((self.target / rel).is_file(), rel)
         gi = (self.target / ".gitignore").read_text("utf-8")
-        for line in ("keys/", "*.key", "release/", "__pycache__/"):
+        for line in ("keys/", "*.key", "*.key.bak.*", ".env", ".env.*", "*.pem", "*.p12", "*.pfx",
+                     "release/", "__pycache__/"):
             self.assertIn(line, gi)
         meta = json.loads((self.target / ".autoupdate-template.json").read_text("utf-8"))
         self.assertEqual(meta["template_version"], au.__version__)
@@ -553,6 +554,33 @@ class InitProjectReuseTests(unittest.TestCase):
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
+
+    def test_publish_default_rejects_sensitive_config_in_dist(self):
+        self.assertEqual(self._init(), 0)
+        self._make_dist("1.0.0")
+        (self.target / "dist" / "NotesApp" / "config.json").write_text("{}", "utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            publish_release.main(["--config", str(self.target / "autoupdate.json"),
+                                  "--version", "1.0.0", "--source", "github", "--dry-run"])
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("--fail-on-sensitive", buf.getvalue())
+
+    def test_manifest_url_logs_redact_query_secrets(self):
+        manifest = self.tmp / "latest.json"
+        manifest.write_text('{"version":"1.0.0","sha256":"' + "a" * 64 + '","size":3}', "utf-8")
+        ok_body = b'{"version":"1.0.0","sha256":"' + b"a" * 64 + b'","size":3}'
+        url = "https://example.com/latest.json?token=TOPSECRET"
+        buf = io.StringIO()
+        with mock.patch.object(publish_release, "_http_request", return_value=(200, ok_body)), \
+                contextlib.redirect_stdout(buf):
+            publish_release._verify_manifest_url(url, manifest, attempts=1, delay=0)
+        self.assertNotIn("TOPSECRET", buf.getvalue())
+        self.assertIn("https://example.com/latest.json", buf.getvalue())
+        with mock.patch.object(publish_release, "_http_request", return_value=(500, b"err")):
+            with self.assertRaises(SystemExit) as cm:
+                publish_release._verify_manifest_url(url, manifest, attempts=1, delay=0)
+        self.assertNotIn("TOPSECRET", str(cm.exception))
 
     def test_verify_manifest_url_checks_version_and_sha(self):
         manifest = self.tmp / "latest.json"
@@ -1134,6 +1162,13 @@ class InitProjectReuseTests(unittest.TestCase):
         ]
         positions = [text.index(name) for name in order]
         self.assertEqual(positions, sorted(positions))
+        self.assertLess(text.index("Dry run release artifacts"), text.index("Restore signing key from secret"))
+        self.assertLess(text.index("Restore signing key from secret"), text.index("Publish to update sources"))
+        for sha in ("11d5960a326750d5838078e36cf38b85af677262",
+                    "a26af69be951a213d495a4c3e4e4022e16d87065",
+                    "ea165f8d65b6e75b540449e92b4886f43607fa02"):
+            self.assertIn(sha, text)
+        self.assertIn('"pyinstaller==6.11.1"', text)
         try:
             import yaml  # type: ignore
         except Exception:

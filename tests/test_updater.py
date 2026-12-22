@@ -299,12 +299,15 @@ class UrlPolicyTests(UpdaterTestBase):
                 trusted_keys={KID: PUB.hex()},
             )
         self.assertIn("不支持的更新源协议", str(cm.exception))
+        identity = b"\x01" + b"\x00" * 31
+        identity_kid = au.public_key_id(identity)
         for bad_keys in (
             {"<key_id>": "a" * 64},
             {"k": "zz"},
             {KID: "<64位十六进制Ed25519公钥>"},
             {"0" * 16: PUB.hex()},
             {KID.upper(): PUB.hex()},
+            {identity_kid: identity.hex()},
         ):
             with self.subTest(bad_keys=bad_keys), self.assertRaises(ValueError):
                 AutoUpdater(
@@ -738,6 +741,26 @@ class InstallAndLockTests(UpdaterTestBase):
                 u.install(staging)
         self.assertIsNone(u._instance_lock)
         self.assertTrue(au._InstanceLock(u.lock_file).acquire().release() is None)
+
+    def test_install_rejects_elevated_by_default_and_uses_absolute_cmd(self):
+        u, staging = self.prepare_install()
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=True):
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+        self.assertIn("管理员权限", str(cm.exception))
+        u.allow_elevated_install = True
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+        argv = popen.call_args.args[0]
+        cwd = popen.call_args.kwargs["cwd"]
+        self.assertTrue(argv[0].replace("\\", "/").lower().endswith("system32/cmd.exe"))
+        self.assertIn("/d", argv)
+        self.assertIn("/c", argv)
+        self.assertTrue(str(argv[-1]).endswith(".bat"))
+        self.assertTrue(cwd.replace("\\", "/").lower().endswith("system32"))
 
     def test_download_and_install_acquires_lock_once(self):
         self.write_manifest(self.build_release(version="2.0.0")[0])

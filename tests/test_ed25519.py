@@ -49,6 +49,11 @@ class Ed25519Tests(unittest.TestCase):
         self.assertFalse(au.ed25519_verify(other, msg, sig))
         self.assertEqual(len(au.public_key_id(pub)), 16)
 
+    def test_low_order_public_keys_rejected(self):
+        identity = b"\x01" + b"\x00" * 31
+        self.assertTrue(au._ed_public_key_is_small_order(identity))
+        self.assertFalse(au.ed25519_verify(identity, b"x", identity + b"\x00" * 32))
+
     def test_cross_check_with_cryptography_if_available(self):
         try:
             from cryptography.hazmat.primitives import serialization

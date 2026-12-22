@@ -368,6 +368,29 @@ class SixReviewReleaseTests(unittest.TestCase):
         self.assertIn("--fail-on-sensitive", msg)
         self.assertFalse((self.out / "latest.json").exists())
 
+    def test_secret_files_always_rejected_even_without_fail_flag(self):
+        for name in ("update_private.key", ".env", ".env.local", "private.pem", "id_rsa",
+                     "update_private.key.bak.20261222120000", "keys/update_private.key"):
+            target = self.dist / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("SECRET", "utf-8")
+            with self.subTest(name=name):
+                _, msg, _ = self.run_release(expect_fail=True)
+                self.assertIn("拒绝打包", msg)
+                self.assertFalse((self.out / "latest.json").exists())
+            target.unlink()
+            if target.parent != self.dist:
+                target.parent.rmdir()
+
+    def test_keygen_windows_uses_icacls_and_acl_failure_warns(self):
+        fake = mock.Mock(returncode=0)
+        with mock.patch.object(keygen.os, "name", "nt"), mock.patch.dict(os.environ, {"USERNAME": "alice"}), \
+                mock.patch.object(keygen.subprocess, "run", return_value=fake) as run:
+            self.assertTrue(keygen.restrict_key_permissions(self.keyfile))
+        self.assertEqual(run.call_args.args[0][0], "icacls")
+        self.assertIn(str(self.keyfile), run.call_args.args[0])
+        self.assertIn("alice:F", run.call_args.args[0])
+
     def test_verify_zip_rejects_nfc_duplicate_names(self):
         zpath = self.tmp / "nfc.zip"
         with zipfile.ZipFile(zpath, "w") as zf:
