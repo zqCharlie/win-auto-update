@@ -207,6 +207,7 @@ def _render_client_config(app: str, exe: str, version: str, manifest_urls: list[
         trusted_keys=cfg.TRUSTED_KEYS,
         channel=cfg.STATE_CHANNEL,
         backup_keep_count=cfg.BACKUP_KEEP_COUNT,
+        policy=getattr(cfg, "UPDATE_POLICY", "balanced"),
     )
 """
 from __future__ import annotations
@@ -218,6 +219,9 @@ APP_VERSION = "{version}"
 STATE_CHANNEL = "{channel}"
 # 更新成功后保留最近几份整目录备份（1..50）；更旧的由 consume_update_result/cleanup 自动清理
 BACKUP_KEEP_COUNT = 3
+# 更新策略："balanced"（默认，易误伤项仅告警不阻断）| "strict"（v1.4.7 行为，全部阻断）
+# 也可写成字典按规则覆盖，如 {{"elevated_install": "block", "rollback_guard": "block"}}
+UPDATE_POLICY = "balanced"
 MANIFEST_URLS = [
 {urls}
 ]
@@ -251,6 +255,7 @@ def _render_guide(app: str, exe: str, version: str, github_repo: str | None,
         "    trusted_keys=cfg.TRUSTED_KEYS,",
         "    channel=cfg.STATE_CHANNEL,",
         "    backup_keep_count=getattr(cfg, \"BACKUP_KEEP_COUNT\", 3),",
+        "    policy=getattr(cfg, \"UPDATE_POLICY\", \"balanced\"),",
         "    log=print,",
         ")",
         "```",
