@@ -2,6 +2,22 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.5.0] - 2026-12-24
+
+更新拒绝策略可配置化（默认从 v1.4.7 的全硬拒绝调整为 `balanced`：易误伤项仅告警不阻断）：
+
+- **新增 `UpdatePolicy` / `resolve_policy`**：`AutoUpdater(..., policy=...)` 支持预设 `"balanced"`（默认）、`"strict"`（恢复 v1.4.7 全硬拒绝）、`UpdatePolicy` 实例或规则字典；规则键为 `elevated_install` / `protected_install_dir` / `rollback_guard`，取值为 `"block"` / `"warn"` / `"allow"`（大小写不敏感，非法值/未知键在构造期抛 `ValueError`）；部分字典未写键按 `balanced` 默认 `"warn"` 合并。
+- **三处易误伤规则纳入策略**：
+  - `elevated_install`：默认 `warn`，管理员/elevated 进程安装时继续并输出 `[policy][warn] elevated_install`；`strict` 保持原文案拒绝。
+  - `protected_install_dir`：默认 `warn`，Program Files / SystemRoot 等受保护目录仅告警，后续可写性探测与磁盘检查保持强制；`strict` 保持原文案拒绝。
+  - `rollback_guard`：默认 `warn`，check/download/install 三处对低于已安装水位或 `published_at` 回退的候选/包放行并告警，水位不降低；`strict` 仍返回 `rollback_blocked` / 抛原错误。
+- **告警可观测**：新增 `AutoUpdater.get_policy_warnings()`（返回副本）、`AutoUpdater.policy` 只读属性；告警同时写入日志与 `last_check_status["policy_warnings"]`（非空时出现），下一次 `check()` 开头清空。
+- **向后兼容**：`allow_elevated_install` / `allow_rollback` 默认值改为 `None`（未传时沿用 `policy`，默认 `warn`）；显式 `True/False` 仍映射 `allow/block` 且优先级高于 `policy`；属性读写改为 property 保持旧代码可用。要保持 v1.4.7 行为请显式 `policy="strict"`。
+- **安全底线不变**：Ed25519 验签/低阶公钥、sha256/size、zip 校验、URL/过期/大小上限、frozen/staging/可写性/磁盘、`install_halt`、防循环 `install_not_effective`、并发实例与 apply 锁仍强制拒绝。
+- **脚手架与示例**：`init_project.py` 生成的 `autoupdate_config.py` 增加 `UPDATE_POLICY = "balanced"`，接入说明/示例透传 `policy=getattr(cfg, "UPDATE_POLICY", "balanced")`；`examples/main_with_autoupdate.py` 同步透传。
+- **文档**：README、SECURITY、SKILL、docs/复用指南、docs/技术方案同步策略说明、默认值差异与迁移建议；`pyproject.toml` / `autoupdate.example.json` 版本更新为 1.5.0。
+- **测试与发布**：新增 17 项策略回归测试（`UpdatePolicyTests`）与脚手架策略断言；全量测试 202 项（199 通过、3 项 Windows-only 跳过），`ruff check .`、`tools/self_test.py` 通过，coverage 总覆盖率 84%；打包完整源码 zip `win-auto-update-v1.5.0.zip`，并同步 GitHub/Gitee 的 `main`、`v1.5.0` tag 与 Release。
+
 ## [1.4.7] - 2026-12-22
 
 质检整改（下载地址占位符、日志脱敏残留、重启工作目录、cmd 传参引号、发布参数校验、版本同步保真）：

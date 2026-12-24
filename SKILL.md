@@ -54,7 +54,7 @@ python tools/init_project.py --app "$APP_NAME" --exe "$APP_NAME.exe" --version 1
   --sign-key keys/update_private.key          # 需要 CI/工程骨架时追加 --with-ci
 ```
 
-生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量，含 `STATE_CHANNEL` 与 `BACKUP_KEEP_COUNT`）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`*.key.bak.*`、`.env*`、`*.pem`、`*.p12`、`*.pfx`、`release/`、`dist/`、`*.spec`、`__pycache__/`（`--config-prefix` 时忽略实际 `release-<prefix>/`）；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。`--with-ci` 额外生成 `.github/workflows/publish-release.yml`（使用 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量，`--config-prefix beta` 时自动替换为 `autoupdate-beta.json` / `autoupdate_config_beta.py`；`bump_version.py` 与 `publish_release.py` 调用都带 `--config "$env:CONFIG_JSON"`；`notes` 空值不传 `--notes` 以保留旧说明）、`.github/workflows/ci.yml`（Python 3.11 + 3.12，ruff + coverage `--fail-under=80` + self_test），在测试/构建/dry-run 完成后才从 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复私钥并在结束时清理；workflow action 固定 commit SHA、PyInstaller/pip 固定版本。
+生成：`autoupdate.json`（发布配置）、`autoupdate_config.py`（客户端常量，含 `STATE_CHANNEL`、`BACKUP_KEEP_COUNT` 与 `UPDATE_POLICY="balanced"`）、`AUTOUPDATE.md`（接入说明）、`.autoupdate-template.json`（模板版本与文件哈希），并追加 `.gitignore` 忽略 `keys/`、`*.key`、`*.key.bak.*`、`.env*`、`*.pem`、`*.p12`、`*.pfx`、`release/`、`dist/`、`*.spec`、`__pycache__/`（`--config-prefix` 时忽略实际 `release-<prefix>/`）；同时复制 `tools/`、`examples/`、`tests/` 与 `self_test.py`。`--with-ci` 额外生成 `.github/workflows/publish-release.yml`（使用 `CONFIG_JSON` / `CLIENT_CONFIG` 环境变量，`--config-prefix beta` 时自动替换为 `autoupdate-beta.json` / `autoupdate_config_beta.py`；`bump_version.py` 与 `publish_release.py` 调用都带 `--config "$env:CONFIG_JSON"`；`notes` 空值不传 `--notes` 以保留旧说明）、`.github/workflows/ci.yml`（Python 3.11 + 3.12，ruff + coverage `--fail-under=80` + self_test），在测试/构建/dry-run 完成后才从 Secret `UPDATE_SIGN_KEY`（64 位 hex 或 base64 32 字节）恢复私钥并在结束时清理；workflow action 固定 commit SHA、PyInstaller/pip 固定版本。
 `--sign-key` 存在时会自动读取私钥种子推导 `key_id` 和公钥并写入客户端配置；若私钥在目标目录外，配置只写相对路径 `keys/update_private.key`，发布时用环境变量 `AUTOUPDATE_SIGN_KEY` 或把私钥放回约定路径。
 beta 通道用 `--config-prefix beta` 生成独立文件；GitHub `releases/latest` 不包含 prerelease，beta 优先用 Gitee/static 或独立清单地址。
 
@@ -83,6 +83,7 @@ updater = AutoUpdater(
     trusted_keys=cfg.TRUSTED_KEYS,
     channel=cfg.STATE_CHANNEL,           # 与发布通道一致，隔离工作目录与 state.json
     backup_keep_count=getattr(cfg, "BACKUP_KEEP_COUNT", 3),  # 成功保留最近 1..50 份备份
+    policy=getattr(cfg, "UPDATE_POLICY", "balanced"),  # 默认 balanced 仅告警；"strict" 恢复 v1.4.7 全硬拒绝
     log=print,
 )
 result = updater.consume_update_result()  # 上次替换失败要提示用户
@@ -98,6 +99,8 @@ with updater.session() as session:        # 统一持锁，防止分步之间被
 ```
 
 线程安全 Tkinter 完整示例见 `examples/main_with_autoupdate.py`。
+
+**更新拒绝策略（v1.5.0）**：`policy` 可为 `"balanced"`（默认）/`"strict"` / `UpdatePolicy` / 规则字典；规则键为 `elevated_install`、`protected_install_dir`、`rollback_guard`，值 `"block"` / `"warn"` / `"allow"`。默认 `balanced` 下管理员进程、受保护目录、抗回滚水位仅告警不阻断（`[policy][warn]`，并可通过 `updater.get_policy_warnings()` 或 `get_last_check_status()["policy_warnings"]` 查看）；签名/完整性/zip/URL/过期/大小上限/可写性/磁盘/`install_halt`/防循环/并发锁仍强制拒绝。需要旧 v1.4.7 行为时显式传 `policy="strict"`。
 
 ### 5. 打包并发布
 
