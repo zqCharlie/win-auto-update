@@ -45,6 +45,7 @@ if _cfg is not None:
     TRUSTED_KEYS = dict(_cfg.TRUSTED_KEYS)
     STATE_CHANNEL = getattr(_cfg, "STATE_CHANNEL", "stable")
     BACKUP_KEEP_COUNT = getattr(_cfg, "BACKUP_KEEP_COUNT", 3)
+    UPDATE_POLICY = getattr(_cfg, "UPDATE_POLICY", "balanced")
 else:
     APP_NAME = "YourApp"
     EXE_NAME = "YourApp.exe"
@@ -57,6 +58,7 @@ else:
     TRUSTED_KEYS = {"<key_id>": "<64位十六进制Ed25519公钥>"}
     STATE_CHANNEL = "stable"
     BACKUP_KEEP_COUNT = 3
+    UPDATE_POLICY = "balanced"
 
 CHECK_INTERVAL_MS = 6 * 3600 * 1000  # 每 6 小时自动复查一次（避免跨天长期只检查一次）
 
@@ -106,6 +108,7 @@ class UpdateApp:
             trusted_keys=TRUSTED_KEYS,
             channel=STATE_CHANNEL,
             backup_keep_count=BACKUP_KEEP_COUNT,
+            policy=UPDATE_POLICY,
             log=lambda msg: print(msg, flush=True),
         )
         # 上一次替换的结果（成功保留最近备份并清理旧备份 / 失败提示用户），在首次启动或升级后第一次运行时可见
