@@ -6,15 +6,16 @@
 
 | 版本 | 支持状态 |
 |---|---|
-| 1.5.0 | 支持（当前版本；新增 `UpdatePolicy` 三档策略，默认 `balanced`：elevated / 受保护目录 / 回滚水位改为仅告警不阻断；安全敏感场景请显式 `policy="strict"` 恢复 v1.4.7 硬拒绝） |
-| 1.4.7 | 建议升级到 1.5.0（v1.5.0 默认行为放宽，升级前请确认是否需要 `policy="strict"`；1.4.7 保留重启工作目录、cmd 引号、URL 脱敏、UTF-8 bat 等修复） |
-| 1.4.6 | 建议升级到 1.5.0（缺少 1.4.7 的修复；v1.5.0 默认不再硬拒绝提权/受保护目录/回滚水位，需要旧严格行为用 `policy="strict"`） |
-| 1.4.5 | 建议升级到 1.5.0（缺少 1.4.6/1.4.7 的发布打包与运行期安全加固） |
-| ≤ 1.4.4 | 建议升级到 1.5.0（缺少备份保留、GitHub 通道过滤/版本分页、apply 锁安装互斥、发布预检与多通道脚手架等） |
+| 1.5.1 | 支持（当前版本；v1.5.0 质检整改：修复状态字段损坏时 `install()` 原生异常、`last_check_status` 告警实时同步、提权探测异常 fail-closed，并修正文档旧默认口径） |
+| 1.5.0 | 建议升级到 1.5.1（新增 `UpdatePolicy` 三档策略，默认 `balanced`：elevated / 受保护目录 / 回滚水位改为仅告警不阻断；安全敏感场景请显式 `policy="strict"` 恢复 v1.4.7 硬拒绝） |
+| 1.4.7 | 建议升级到 1.5.1（v1.5.0 默认行为放宽，升级前请确认是否需要 `policy="strict"`；1.4.7 保留重启工作目录、cmd 引号、URL 脱敏、UTF-8 bat 等修复） |
+| 1.4.6 | 建议升级到 1.5.1（缺少 1.4.7 的修复；v1.5.0 默认不再硬拒绝提权/受保护目录/回滚水位，需要旧严格行为用 `policy="strict"`） |
+| 1.4.5 | 建议升级到 1.5.1（缺少 1.4.6/1.4.7 的发布打包与运行期安全加固） |
+| ≤ 1.4.4 | 建议升级到 1.5.1（缺少备份保留、GitHub 通道过滤/版本分页、apply 锁安装互斥、发布预检与多通道脚手架等） |
 
-## 安全模型（1.2.1 起；1.4.7 延续并加固；1.5.0 引入可配置拒绝策略）
+## 安全模型（1.2.1 起；1.4.7 延续并加固；1.5.0 引入可配置拒绝策略；1.5.1 内部质检整改）
 
-- **更新拒绝策略（1.5.0）**：`AutoUpdater(..., policy=...)` 控制三项易误伤检查：`elevated_install`（管理员/elevated 进程自更新）、`protected_install_dir`（Program Files / SystemRoot 等目录名检查）、`rollback_guard`（低于已安装水位或 `published_at` 回退的候选/下载/安装复核）。每项可取 `block` / `warn` / `allow`。**默认 `balanced` 全部为 `warn`：不阻断、仅输出 `[policy][warn]` 并记录到 `get_policy_warnings()` / `last_check_status["policy_warnings"]`**。注意：`balanced` 下管理员进程仍可能在用户可写工作目录运行替换脚本，存在本地提权/脚本劫持风险面；安全敏感、企业管控或需要与 v1.4.7 完全一致时请显式 `policy="strict"`（三项均 `block`）。受保护目录在 `warn` 下仍受目录可写性探测与磁盘检查约束；抗回滚水位在 `warn`/`allow` 下不降低，仅放行当前候选。签名/完整性/zip/URL/过期/大小上限/磁盘/可写性/`install_halt`/防循环/并发锁等安全底线不在策略可配置范围，始终保持强制拒绝。
+- **更新拒绝策略（1.5.0；1.5.1 质检整改）**：`AutoUpdater(..., policy=...)` 控制三项易误伤检查：`elevated_install`（管理员/elevated 进程自更新）、`protected_install_dir`（Program Files / SystemRoot 等目录名检查）、`rollback_guard`（低于已安装水位或 `published_at` 回退的候选/下载/安装复核）。每项可取 `block` / `warn` / `allow`。**默认 `balanced` 全部为 `warn`：不阻断、仅输出 `[policy][warn]` 并记录到 `get_policy_warnings()` / `last_check_status["policy_warnings"]`（1.5.1 起直接读取 `last_check_status` 属性也实时包含 `download()`/`install()` 阶段告警）**。提权状态探测异常时按 elevated 处理（fail-closed，`strict` 下拒绝、`balanced` 下告警）。注意：`balanced` 下管理员进程仍可能在用户可写工作目录运行替换脚本，存在本地提权/脚本劫持风险面；安全敏感、企业管控或需要与 v1.4.7 完全一致时请显式 `policy="strict"`（三项均 `block`）。受保护目录在 `warn` 下仍受目录可写性探测与磁盘检查约束；抗回滚水位在 `warn`/`allow` 下不降低，仅放行当前候选。签名/完整性/zip/URL/过期/大小上限/磁盘/可写性/`install_halt`/防循环/并发锁等安全底线不在策略可配置范围，始终保持强制拒绝。
 - **信任根在客户端**：客户端内置 `trusted_keys`（Ed25519 公钥映射），`check()` 先验签再比较版本；manifest 任一字段被改、签名缺失、`key_id` 未知都会拒绝该源。
 - **传输**：远程更新源默认只允许 `https`；HTTP 重定向逐跳校验并拒绝 https→http 降级，请求使用 `Accept-Encoding: identity`；`http`、`file://`、UNC、本地盘符必须显式开启 `allow_insecure_http` / `allow_local_sources`，仅用于本地自测或内网。
 - **完整性**：`sha256` 必填（64 位十六进制），下载强制校验；`size` 提供时同时校验。

@@ -2,6 +2,16 @@
 
 本文件记录所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [1.5.1] - 2026-12-24
+
+内部质检整改（修复 v1.5.0 质检报告 QA-01～QA-04，保持 `balanced` 默认策略不变）：
+
+- **P2 文档口径修正（QA-01）**：更新 `SKILL.md` 中仍描述 v1.4.7「默认拒绝管理员/elevated」「硬拒绝回退 manifest」的旧表述，改为默认 `balanced` 仅告警、`policy="strict"`/显式旧参数才硬拒绝；`docs/技术方案.md` 历史验收段补充 v1.5.0 默认变更说明，避免与当前行为冲突。
+- **P3 `install()` 状态字段容错（QA-02）**：`_install()` 中 `installed_published_at` 解析增加 `TypeError`/`ValueError` 兜底（非法值按缺失处理），与 `check()`/`_download()` 保持一致，不再向调用方泄漏原生 `ValueError`。
+- **P3 告警可观测性一致（QA-03）**：`last_check_status` 改为只读 property（内部 `_last_check_status`），读取属性与 `get_last_check_status()` 均实时附带当前 `policy_warnings`（含 `download()`/`install()` 阶段告警）；告警仍写入日志并通过 `get_policy_warnings()` 返回副本。
+- **P3 提权探测 fail-closed（QA-04）**：`_is_process_elevated()` 在 Windows API 探测异常时按 elevated 处理（`strict` 拒绝、`balanced` 告警后继续），不再因探测失败静默放行管理员边界。
+- **测试与文档**：新增 3 项回归测试（提权探测异常 fail-closed、损坏 `installed_published_at` 状态、`last_check_status` 属性含安装期告警），并更新受模拟 Windows 影响的既有测试 mock；全量测试 205 项（202 通过、3 项 Windows-only 跳过），`ruff check .`、`tools/self_test.py` 通过，coverage 总覆盖率 84%；同步更新 README/SECURITY/SKILL/docs/复用指南/docs/技术方案、`pyproject.toml` 与 `autoupdate.example.json` 版本为 1.5.1。
+
 ## [1.5.0] - 2026-12-24
 
 更新拒绝策略可配置化（默认从 v1.4.7 的全硬拒绝调整为 `balanced`：易误伤项仅告警不阻断）：
