@@ -696,7 +696,8 @@ class InstallAndLockTests(UpdaterTestBase):
         outside = self.tmp / "outside_staging"
         outside.mkdir()
         (outside / "MyApp.exe").write_bytes(b"new")
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True):
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False):
             with self.assertRaises(UpdateError) as cm:
                 u.install(outside)
         self.assertIn("staging", str(cm.exception))
@@ -704,7 +705,8 @@ class InstallAndLockTests(UpdaterTestBase):
         for bad in (u.work_dir, u.work_dir / "backup", u.work_dir / "download"):
             bad.mkdir(parents=True, exist_ok=True)
             (bad / "MyApp.exe").write_bytes(b"bad")
-            with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True):
+            with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(au, "_is_process_elevated", return_value=False):
                 with self.assertRaises(UpdateError) as cm2:
                     u.install(bad)
             self.assertIn("staging", str(cm2.exception))
@@ -715,7 +717,9 @@ class InstallAndLockTests(UpdaterTestBase):
         u.result_file.write_text("status=rolled_back\nfrom=1.0.0\nto=1.1.0\nrc=8\n", "utf-8")
         u.backup_dir.mkdir(parents=True, exist_ok=True)
         (u.backup_dir / "MyApp.exe").write_bytes(b"previous backup")
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au.subprocess, "Popen") as popen:
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
             bat = u.install(staging)
         self.assertTrue(u.result_file.exists())
         self.assertEqual(u.result_file.read_text("utf-8"), "status=rolled_back\nfrom=1.0.0\nto=1.1.0\nrc=8\n")
@@ -730,7 +734,9 @@ class InstallAndLockTests(UpdaterTestBase):
         manifest = self.build_release()[0]
         self.write_manifest(manifest)
         u._manifest = manifest
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au, "_write_bat", side_effect=OSError("disk full")):
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au, "_write_bat", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 u.install(staging)
         self.assertIsNone(u._instance_lock)
@@ -738,7 +744,9 @@ class InstallAndLockTests(UpdaterTestBase):
 
     def test_popen_failure_releases_lock_and_allows_retry(self):
         u, staging = self.prepare_install()
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au.subprocess, "Popen", side_effect=OSError("blocked by antivirus")):
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen", side_effect=OSError("blocked by antivirus")):
             with self.assertRaises(OSError):
                 u.install(staging)
         self.assertIsNone(u._instance_lock)
@@ -780,7 +788,9 @@ class InstallAndLockTests(UpdaterTestBase):
             calls.append(lock)
             return acquire(lock)
 
-        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(au.subprocess, "Popen"), \
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen"), \
                 mock.patch.object(au._InstanceLock, "acquire", spy):
             u.download_and_install()
         self.assertEqual(len(calls), 1)
@@ -1064,6 +1074,7 @@ class FiveReviewHardeningTests(UpdaterTestBase):
         (staging / "MyApp.exe").write_bytes(b"new")
         u._manifest = {"version": "2.0.0"}
         with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
                 mock.patch.object(au.subprocess, "Popen"):
             bat = u.install(staging)
         self.assertRegex(bat.name, r"^apply_update_\d+_\d+_[0-9a-f]{8}\.bat$")
@@ -1169,6 +1180,7 @@ class SixReviewHardeningTests(UpdaterTestBase):
         self.assertEqual(state["install_halt"]["status"], "rollback_failed")
         u._manifest = {"version": "2.0.0"}
         with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
                 mock.patch.object(au.subprocess, "Popen") as popen:
             with self.assertRaises(UpdateError) as cm:
                 u.install(staging)
@@ -1177,6 +1189,7 @@ class SixReviewHardeningTests(UpdaterTestBase):
         self.assertIsNone(u._instance_lock)
         self.assertTrue(u.clear_install_halt())
         with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
                 mock.patch.object(au.subprocess, "Popen") as popen:
             u.install(staging)
             popen.assert_called_once()
@@ -1268,6 +1281,7 @@ class SixReviewHardeningTests(UpdaterTestBase):
             staging = u.extract()
             self.assertTrue((staging / "MyApp.exe").is_file())
             with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(au, "_is_process_elevated", return_value=False), \
                     mock.patch.object(au.subprocess, "Popen"):
                 session.install(staging)
         # install 成功后退出 with 仍保持实例锁，避免主程序退出前被其他实例 cleanup 删除 staging
@@ -1388,6 +1402,7 @@ class SevenReviewUpdaterTests(UpdaterTestBase):
         fresh = u.work_dir / "apply_update_active.lock"
         fresh.write_text("999", "utf-8")
         with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
                 mock.patch.object(au.subprocess, "Popen") as popen:
             with self.assertRaises(UpdateError) as cm:
                 u.install(staging)
@@ -1398,6 +1413,7 @@ class SevenReviewUpdaterTests(UpdaterTestBase):
         old_time = time.time() - 48 * 3600
         os.utime(fresh, (old_time, old_time))
         with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
                 mock.patch.object(au.subprocess, "Popen") as popen:
             bat = u.install(staging)
             popen.assert_called_once()
@@ -1593,6 +1609,33 @@ class UpdatePolicyTests(UpdaterTestBase):
         self.assertIn("管理员权限", str(cm.exception))
         popen.assert_not_called()
         self.assertEqual(u.get_policy_warnings(), [])
+
+    def test_elevated_probe_failure_fails_closed(self):
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.dict(sys.modules, {"ctypes": None}):
+            self.assertTrue(au._is_process_elevated())
+
+    def test_install_ignores_corrupt_installed_published_at_state(self):
+        u, staging = self.prepare_install(policy="balanced")
+        u._manifest = {"version": "2.0.0", "published_at": "2026-12-20T00:00:00Z"}
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.state_file.write_text(
+            json.dumps({"installed_version": "2.0.0", "installed_published_at": "bad"}),
+            "utf-8",
+        )
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+        popen.assert_called_once()
+
+    def test_last_check_status_property_includes_late_policy_warnings(self):
+        u, staging = self.prepare_install(policy="balanced")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=True), \
+                mock.patch.object(au.subprocess, "Popen"):
+            u.install(staging)
+        self.assertTrue(any("elevated_install" in line for line in u.last_check_status.get("policy_warnings", [])))
+        self.assertEqual(u.get_last_check_status(), u.last_check_status)
 
     def test_protected_install_dir_balanced_warns_and_proceeds(self):
         protected_root = self.tmp / "ProgramFiles"
