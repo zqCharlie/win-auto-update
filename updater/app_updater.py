@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.5.0。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.5.1。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -64,7 +64,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 __all__ = [
     "VERSION_RE",
@@ -183,7 +183,8 @@ def _is_process_elevated() -> bool:
         import ctypes
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
-        return False
+        # 无法确认提权状态时按 elevated 处理（fail-closed）：strict 下拒绝，balanced 下告警后继续
+        return True
 
 
 def _windows_system_root() -> Path:
@@ -966,12 +967,26 @@ class AutoUpdater:
         self._zip_path: Path | None = None
         self._lock = threading.RLock()
         self._instance_lock: _InstanceLock | None = None
-        self.last_check_status: dict = {"status": "not_checked"}
+        self._last_check_status: dict = {"status": "not_checked"}
 
     # ------------------------------------------------------------------ 策略与基础
     @property
     def policy(self) -> UpdatePolicy:
         return self._policy
+
+    @property
+    def last_check_status(self) -> dict:
+        """最近一次 check() 状态副本；始终附带当前策略告警（含 download/install 阶段）。"""
+        with self._lock:
+            status = dict(self._last_check_status)
+            if self._policy_warnings:
+                status["policy_warnings"] = list(self._policy_warnings)
+            return status
+
+    @last_check_status.setter
+    def last_check_status(self, value: dict) -> None:
+        with self._lock:
+            self._last_check_status = dict(value)
 
     @property
     def allow_elevated_install(self) -> bool:
@@ -997,9 +1012,6 @@ class AutoUpdater:
         self._emit(line)
 
     def _set_check_status(self, status: dict) -> None:
-        if self._policy_warnings:
-            status = dict(status)
-            status["policy_warnings"] = list(self._policy_warnings)
         self.last_check_status = status
 
     def get_policy_warnings(self) -> list[str]:
@@ -1947,7 +1959,10 @@ class AutoUpdater:
                                 f"目标版本 {version} 低于已安装水位 {installed_version}，"
                                 "按当前策略继续安装（复核阶段）",
                             )
-                installed_pub = float(state.get("installed_published_at") or 0) or None
+                try:
+                    installed_pub = float(state.get("installed_published_at") or 0) or None
+                except (TypeError, ValueError):
+                    installed_pub = None
                 if manifest.get("published_at") and installed_pub:
                     pub_ts = _parse_utc_timestamp(manifest["published_at"], "published_at")
                     if pub_ts < installed_pub:
@@ -2183,12 +2198,8 @@ class AutoUpdater:
         return removed
 
     def get_last_check_status(self) -> dict:
-        """返回最近一次 check() 的结构化状态：update/up_to_date/failed/rollback_blocked/backoff/throttled/install_not_effective。"""
-        with self._lock:
-            status = dict(self.last_check_status)
-            if self._policy_warnings:
-                status["policy_warnings"] = list(self._policy_warnings)
-            return status
+        """返回最近一次 check() 的结构化状态副本（策略告警非空时附 policy_warnings）。"""
+        return self.last_check_status
 
     def cleanup(self) -> None:
         """清理上一轮更新残留（建议每次启动时调用一次，整体容错不抛异常）。
