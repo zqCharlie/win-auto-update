@@ -101,6 +101,12 @@ class InitProjectReuseTests(unittest.TestCase):
         self.assertEqual(mod.APP_VERSION, "1.0.0")
         self.assertEqual(mod.MANIFEST_URLS, [s["manifest_url"] for s in cfg["sources"]])
         self.assertEqual(mod.TRUSTED_KEYS, {au.public_key_id(pub): pub.hex()})
+        self.assertEqual(mod.UPDATE_POLICY, "balanced")
+        client_text = (self.target / "autoupdate_config.py").read_text("utf-8")
+        self.assertIn('policy=getattr(cfg, "UPDATE_POLICY", "balanced")', client_text)
+        self.assertIn('UPDATE_POLICY = "balanced"', client_text)
+        guide_text = (self.target / "AUTOUPDATE.md").read_text("utf-8")
+        self.assertIn('policy=getattr(cfg, "UPDATE_POLICY", "balanced")', guide_text)
 
     def test_init_refuses_overwrite_without_force(self):
         self.assertEqual(self._init(), 0)
@@ -886,6 +892,8 @@ class InitProjectReuseTests(unittest.TestCase):
         self.assertIn("channel=cfg.STATE_CHANNEL", beta_client)
         self.assertIn("BACKUP_KEEP_COUNT = 3", gi_config)
         self.assertIn("backup_keep_count=cfg.BACKUP_KEEP_COUNT", gi_config)
+        self.assertIn('UPDATE_POLICY = "balanced"', beta_client)
+        self.assertIn('policy=getattr(cfg, "UPDATE_POLICY", "balanced")', beta_client)
         gi = (self.target / ".gitignore").read_text("utf-8")
         for line in ("dist/", "*.spec", "release-beta/"):
             self.assertIn(line, gi)

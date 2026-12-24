@@ -90,6 +90,8 @@ class UpdaterTestBase(unittest.TestCase):
         kw.setdefault("allow_local_sources", True)
         kw.setdefault("trusted_keys", {KID: PUB.hex()})
         kw.setdefault("log", self.logs.append)
+        # 既有严格语义用例默认使用 strict（v1.4.7 行为）；新策略默认 balanced 的用例显式覆盖 policy
+        kw.setdefault("policy", "strict")
         urls = [str(manifest_path or (self.src / "latest.json"))]
         return AutoUpdater("MyApp", "1.0.0", exe_name="MyApp.exe", manifest_urls=urls, **kw)
 
@@ -1470,6 +1472,342 @@ class FinalQaBatAndCmdTests(unittest.TestCase):
     def test_redact_ipv6_keeps_brackets(self):
         self.assertEqual(au._redact("https://[::1]:8443/a/b?token=x"), "https://[::1]:8443/a/b")
         self.assertEqual(au._redact("https://alice:pw@example.com/a/b?x=1"), "https://example.com/a/b")
+
+
+
+class UpdatePolicyTests(UpdaterTestBase):
+    """v1.5.0 更新拒绝策略可配置化：balanced 默认仅告警、strict 恢复 v1.4.7 行为。"""
+
+    def prepare_install(self, policy="balanced", **kw):
+        self.write_manifest(self.build_release(version="2.0.0")[0])
+        u = self.make_updater(policy=policy, **kw)
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        staging = u.work_dir / "staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / "MyApp.exe").write_bytes(b"new exe")
+        u._manifest = {"version": "2.0.0"}
+        return u, staging
+
+    def _advance_watermark(self, u, version="2.0.0", published_at="2026-12-20T00:00:00Z"):
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        if published_at:
+            u.state_file.write_text(
+                json.dumps({"pending_install": {"published_at": published_at}}), "utf-8")
+        u.result_file.write_text(f"status=ok\nfrom=1.0.0\nto={version}\n", "utf-8")
+        res = u.consume_update_result()
+        self.assertTrue(res["ok"])
+
+    def test_resolve_policy_defaults_presets_dict_and_invalid(self):
+        p = au.resolve_policy()
+        self.assertEqual(
+            (p.elevated_install, p.protected_install_dir, p.rollback_guard),
+            ("warn", "warn", "warn"),
+        )
+        self.assertEqual(au.resolve_policy(None), p)
+        self.assertIs(au.resolve_policy(p), p)
+        strict = au.resolve_policy(" STRICT ")
+        self.assertEqual(
+            (strict.elevated_install, strict.protected_install_dir, strict.rollback_guard),
+            ("block", "block", "block"),
+        )
+        part = au.resolve_policy({"elevated_install": "block"})
+        self.assertEqual(
+            (part.elevated_install, part.protected_install_dir, part.rollback_guard),
+            ("block", "warn", "warn"),
+        )
+        self.assertEqual(au.UpdatePolicy(elevated_install=" Allow ").elevated_install, "allow")
+        for bad in ("bogus", 123, ["warn"]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    au.resolve_policy(bad)
+        for bad in ({"elevated_install": "bogus"}, {"unknown": "block"}, {"rollback_guard": 1}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    au.resolve_policy(bad)
+        with self.assertRaises(ValueError):
+            au.UpdatePolicy(rollback_guard="nope")
+
+    def test_auto_updater_policy_defaults_and_legacy_flags(self):
+        u = self.make_updater(policy="balanced")
+        self.assertEqual(
+            (u.policy.elevated_install, u.policy.protected_install_dir, u.policy.rollback_guard),
+            ("warn", "warn", "warn"),
+        )
+        self.assertTrue(u.allow_elevated_install)
+        self.assertTrue(u.allow_rollback)
+        u_allow = self.make_updater(policy="balanced", allow_elevated_install=True, allow_rollback=True)
+        self.assertEqual((u_allow.policy.elevated_install, u_allow.policy.rollback_guard), ("allow", "allow"))
+        u_block = self.make_updater(policy="balanced", allow_elevated_install=False, allow_rollback=False)
+        self.assertEqual((u_block.policy.elevated_install, u_block.policy.rollback_guard), ("block", "block"))
+        self.assertFalse(u_block.allow_elevated_install)
+        self.assertFalse(u_block.allow_rollback)
+        # 旧代码的属性读写仍然生效
+        u.allow_elevated_install = False
+        self.assertEqual(u.policy.elevated_install, "block")
+        u.allow_elevated_install = True
+        self.assertEqual(u.policy.elevated_install, "allow")
+        u.allow_rollback = False
+        self.assertEqual(u.policy.rollback_guard, "block")
+        u.allow_rollback = True
+        self.assertEqual(u.policy.rollback_guard, "allow")
+        u_strict = self.make_updater(policy="strict")
+        self.assertEqual(
+            (u_strict.policy.elevated_install, u_strict.policy.protected_install_dir, u_strict.policy.rollback_guard),
+            ("block", "block", "block"),
+        )
+        with self.assertRaises(ValueError):
+            self.make_updater(policy="bogus")
+
+    def test_elevated_install_balanced_warns_and_proceeds(self):
+        u, staging = self.prepare_install(policy="balanced")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+        popen.assert_called_once()
+        self.assertTrue(any("[policy][warn] elevated_install" in line for line in self.logs), self.logs)
+        self.assertTrue(any("elevated_install" in line for line in u.get_policy_warnings()), self.logs)
+        copy = u.get_policy_warnings()
+        copy.append("tampered")
+        self.assertNotIn("tampered", u.get_policy_warnings())
+
+    def test_elevated_install_allow_mode_is_silent(self):
+        u, staging = self.prepare_install(policy={"elevated_install": "allow"})
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+        popen.assert_called_once()
+        self.assertFalse(any("elevated_install" in line for line in self.logs), self.logs)
+        self.assertEqual(u.get_policy_warnings(), [])
+
+    def test_elevated_install_strict_blocks(self):
+        u, staging = self.prepare_install(policy="strict")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=True), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+        self.assertIn("管理员权限", str(cm.exception))
+        popen.assert_not_called()
+        self.assertEqual(u.get_policy_warnings(), [])
+
+    def test_protected_install_dir_balanced_warns_and_proceeds(self):
+        protected_root = self.tmp / "ProgramFiles"
+        u, staging = self.prepare_install(policy="balanced")
+        u.app_dir = protected_root / "MyApp"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        with mock.patch.dict(os.environ, {"ProgramFiles": str(protected_root)}), \
+                mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+        popen.assert_called_once()
+        self.assertTrue(any("[policy][warn] protected_install_dir" in line for line in self.logs), self.logs)
+
+    def test_protected_install_dir_strict_blocks(self):
+        protected_root = self.tmp / "ProgramFiles"
+        u, staging = self.prepare_install(policy="strict")
+        u.app_dir = protected_root / "MyApp"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        with mock.patch.dict(os.environ, {"ProgramFiles": str(protected_root)}), \
+                mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+        self.assertIn("位于受保护目录", str(cm.exception))
+        popen.assert_not_called()
+
+    def test_protected_dir_warn_still_fails_when_not_writable(self):
+        protected_root = self.tmp / "ProgramFiles"
+        u, staging = self.prepare_install(policy="balanced")
+        u.app_dir = protected_root / "MyApp"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        with mock.patch.dict(os.environ, {"ProgramFiles": str(protected_root)}), \
+                mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.tempfile, "mkstemp", side_effect=PermissionError("denied")):
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+        self.assertIn("安装目录不可写", str(cm.exception))
+
+    def test_rollback_guard_balanced_warns_and_keeps_watermark(self):
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u = self.make_updater(policy="balanced")
+        self.assertIsNotNone(u.check(force=True))
+        self._advance_watermark(u)
+        self.write_manifest(self.build_release(version="1.5.0", published_at="2026-12-21T00:00:00Z")[0])
+        self.logs.clear()
+        got = u.check(force=True)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["version"], "1.5.0")
+        self.assertTrue(any("[policy][warn] rollback_guard" in line for line in self.logs), self.logs)
+        status = u.get_last_check_status()
+        self.assertEqual(status["status"], "update")
+        self.assertTrue(any("rollback_guard" in item for item in status.get("policy_warnings", [])))
+        self.assertEqual(json.loads(u.state_file.read_text("utf-8"))["installed_version"], "2.0.0")
+        # 下一次 check 开头清空上一轮告警；高于已安装水位的版本不再触发回滚告警
+        self.write_manifest(self.build_release(version="2.1.0", published_at="2026-12-21T00:00:00Z")[0])
+        self.assertIsNotNone(u.check(force=True))
+        self.assertEqual(u.get_policy_warnings(), [])
+        self.assertNotIn("policy_warnings", u.get_last_check_status())
+
+    def test_rollback_guard_strict_blocks_as_v147(self):
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u = self.make_updater(policy="strict")
+        self.assertIsNotNone(u.check(force=True))
+        self._advance_watermark(u)
+        self.write_manifest(self.build_release(version="1.5.0", published_at="2026-12-21T00:00:00Z")[0])
+        self.logs.clear()
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("拒绝疑似回滚" in line and "installed_version" in line for line in self.logs), self.logs)
+        self.assertEqual(u.get_last_check_status()["status"], "rollback_blocked")
+
+    def test_rollback_guard_published_at_balanced_warns(self):
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u = self.make_updater(policy="balanced")
+        self.assertIsNotNone(u.check(force=True))
+        self._advance_watermark(u, published_at="2026-12-20T00:00:00Z")
+        self.write_manifest(self.build_release(version="2.1.0", published_at="2026-12-01T00:00:00Z")[0])
+        self.logs.clear()
+        got = u.check(force=True)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["version"], "2.1.0")
+        self.assertTrue(any("published_at 回退候选" in line for line in self.policy_logs_containing("rollback_guard")), self.logs)
+
+    def policy_logs_containing(self, needle):
+        return [line for line in self.logs if needle in line]
+
+    def test_rollback_guard_download_and_install_revalidation_balanced(self):
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u = self.make_updater(policy="balanced")
+        self.assertIsNotNone(u.check(force=True))
+        self._advance_watermark(u)
+        m15, _ = self.build_release(version="1.5.0", published_at="2026-12-21T00:00:00Z")
+        self.write_manifest(m15)
+        self.logs.clear()
+        got = u.check(force=True)
+        self.assertEqual(got["version"], "1.5.0")
+        self.assertTrue(u.download().is_file())
+        self.assertTrue(any("继续下载（复核阶段）" in line for line in self.policy_logs_containing("rollback_guard")), self.logs)
+        staging = u.extract()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+        popen.assert_called_once()
+        self.assertTrue(any("继续安装（复核阶段）" in line for line in self.policy_logs_containing("rollback_guard")), self.logs)
+
+    def test_rollback_guard_download_and_install_revalidation_strict(self):
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u = self.make_updater(policy="strict")
+        self.assertIsNotNone(u.check(force=True))
+        self._advance_watermark(u)
+        m15, _ = self.build_release(version="1.5.0", published_at="2026-12-21T00:00:00Z")
+        self.write_manifest(m15)
+        u._manifest = m15
+        with self.assertRaises(UpdateError) as cm:
+            u.download()
+        self.assertIn("拒绝疑似回滚下载", str(cm.exception))
+        # 安装前复核：严格模式同样拒绝
+        staging = u.work_dir / "staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / "MyApp.exe").write_bytes(b"new exe")
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        u._manifest = m15
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm2:
+                u.install(staging)
+        self.assertIn("拒绝疑似回滚安装", str(cm2.exception))
+        popen.assert_not_called()
+        self.assertIsNone(u._instance_lock)
+
+    def test_rollback_guard_published_at_download_install_balanced_warns(self):
+        self.write_manifest(self.build_release(version="2.0.0", published_at="2026-12-20T00:00:00Z")[0])
+        u = self.make_updater(policy="balanced")
+        self.assertIsNotNone(u.check(force=True))
+        self._advance_watermark(u, published_at="2026-12-20T00:00:00Z")
+        m21, _ = self.build_release(version="2.1.0", published_at="2026-12-01T00:00:00Z")
+        u._manifest = m21
+        self.logs.clear()
+        self.assertTrue(u.download().is_file())
+        self.assertTrue(any("published_at 早于已安装版本发布时间" in line
+                            for line in self.policy_logs_containing("rollback_guard")), self.logs)
+        staging = u.extract()
+        u.app_dir = self.tmp / "app"
+        u.app_dir.mkdir(parents=True, exist_ok=True)
+        (u.app_dir / "MyApp.exe").write_bytes(b"old exe")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True),                 mock.patch.object(au, "_is_process_elevated", return_value=False),                 mock.patch.object(au.subprocess, "Popen") as popen:
+            u.install(staging)
+        popen.assert_called_once()
+        self.assertTrue(any("继续安装（复核阶段）" in line
+                            for line in self.policy_logs_containing("rollback_guard")), self.logs)
+
+    def test_balanced_policy_keeps_install_halt_rejection(self):
+        u, staging = self.prepare_install(policy="balanced")
+        u.work_dir.mkdir(parents=True, exist_ok=True)
+        u.result_file.write_text(
+            "status=rollback_failed\nfrom=1.0.0\nto=2.0.0\nrc=8\nrollback_rc=16\n", "utf-8")
+        self.assertFalse(u.consume_update_result()["ok"])
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(au, "_is_process_elevated", return_value=False), \
+                mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(staging)
+        self.assertIn("clear_install_halt", str(cm.exception))
+        popen.assert_not_called()
+        self.assertIsNone(u._instance_lock)
+
+    def test_balanced_policy_keeps_signature_expiry_and_sha256_rejections(self):
+        m, _ = self.build_release()
+        m["notes"] = "tampered"
+        self.write_manifest(m)
+        u = self.make_updater(policy="balanced")
+        self.assertIsNone(u.check(force=True))
+        self.assertTrue(any("签名校验失败" in line for line in self.logs), self.logs)
+        # 过期与 sha256 篡改在 balanced 下仍强制拒绝
+        self.write_manifest(self.build_release(version="1.2.0")[0])
+        self.assertIsNotNone(u.check(force=True))
+        u._manifest["expires"] = "2000-01-01T00:00:00Z"
+        with self.assertRaises(UpdateError) as cm:
+            u.download()
+        self.assertIn("已过期", str(cm.exception))
+        u._manifest.pop("expires")
+        u._manifest["sha256"] = "0" * 64
+        with self.assertRaises(UpdateError) as cm2:
+            u.download()
+        self.assertIn("SHA256", str(cm2.exception))
+
+    def test_balanced_policy_keeps_staging_and_apply_lock_rejections(self):
+        u, staging = self.prepare_install(policy="balanced")
+        outside = self.tmp / "outside_staging"
+        outside.mkdir()
+        (outside / "MyApp.exe").write_bytes(b"new exe")
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True),                 mock.patch.object(au, "_is_process_elevated", return_value=False),                 mock.patch.object(au.subprocess, "Popen") as popen:
+            with self.assertRaises(UpdateError) as cm:
+                u.install(outside)
+        self.assertIn("staging", str(cm.exception))
+        popen.assert_not_called()
+        self.assertIsNone(u._instance_lock)
+        with mock.patch.object(au, "_IS_WINDOWS", True), mock.patch.object(sys, "frozen", True, create=True),                 mock.patch.object(u, "_check_install_preconditions"),                 mock.patch.object(au.os, "open", side_effect=FileExistsError("exists")),                 mock.patch.object(au.subprocess, "Popen") as popen2:
+            with self.assertRaises(UpdateError) as cm2:
+                u.install(staging)
+        self.assertIn("apply_update 锁已存在", str(cm2.exception))
+        popen2.assert_not_called()
+        self.assertIsNone(u._instance_lock)
 
 
 if __name__ == "__main__":
