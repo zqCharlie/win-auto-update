@@ -1,4 +1,4 @@
-"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.4.7。
+"""Windows exe 自动在线更新模块（纯标准库，无服务器方案）· v1.5.0。
 
 流程：检查 -> 验签 -> 下载 -> SHA256 校验 -> 解压 -> 退出 -> 批处理脚本
 （备份 -> 覆盖 -> 失败回滚 -> 写结果）-> 重新启动。无需后端服务。
@@ -9,6 +9,11 @@
 - sha256 必填且必须是 64 位十六进制；
 - version / app_name / exe_name 白名单校验，解压限制条目数、总大小，拒绝路径穿越与符号链接；
 - 本地目录 / file:// / UNC / http 需要显式开启 allow_local_sources / allow_insecure_http。
+
+更新拒绝策略（policy）：
+- 默认 "balanced"：管理员/elevated 进程、受保护安装目录、抗回滚水位等易误伤项仅告警不阻断；
+- "strict"：恢复 v1.4.7 的全部硬拒绝行为（安全敏感或企业管控场景推荐显式使用）；
+- 也可传 UpdatePolicy 或规则字典按项配置（"block" / "warn" / "allow"）。
 
 用法（主程序里）：
     from app_updater import AutoUpdater, UpdateError, UpdateCancelled
@@ -56,15 +61,18 @@ import urllib.request
 import uuid
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.4.7"
+__version__ = "1.5.0"
 
 __all__ = [
     "VERSION_RE",
     "AutoUpdater",
     "UpdateCancelled",
     "UpdateError",
+    "UpdatePolicy",
+    "resolve_policy",
     "UpdateSession",
     "APP_NAME_RE",
     "PLATFORM_RE",
@@ -112,6 +120,59 @@ except Exception:  # pragma: no cover - 未安装时走纯 Python
 _MAX_MANIFEST_BYTES = 1024 * 1024  # 1 MiB
 _DEFAULT_MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 _DEFAULT_MAX_EXTRACT_ENTRIES = 20000
+
+
+_POLICY_MODES = ("block", "warn", "allow")
+_POLICY_FIELDS = ("elevated_install", "protected_install_dir", "rollback_guard")
+_POLICY_PRESETS = {
+    "balanced": {"elevated_install": "warn", "protected_install_dir": "warn", "rollback_guard": "warn"},
+    "strict": {"elevated_install": "block", "protected_install_dir": "block", "rollback_guard": "block"},
+}
+
+
+@dataclass(frozen=True)
+class UpdatePolicy:
+    """更新拒绝策略：每条规则取 block（拒绝）/ warn（放行并告警）/ allow（放行不告警）。"""
+
+    elevated_install: str = "warn"
+    protected_install_dir: str = "warn"
+    rollback_guard: str = "warn"
+
+    def __post_init__(self) -> None:
+        for name in _POLICY_FIELDS:
+            value = getattr(self, name)
+            if not isinstance(value, str) or value.strip().lower() not in _POLICY_MODES:
+                raise ValueError(
+                    f"非法的策略模式 {name}={value!r}（允许值: {', '.join(_POLICY_MODES)}）"
+                )
+            object.__setattr__(self, name, value.strip().lower())
+
+
+def resolve_policy(policy: UpdatePolicy | Mapping[str, str] | str | None = None) -> UpdatePolicy:
+    """把 None / 预设名 / 部分字典 / UpdatePolicy 归一为 UpdatePolicy（默认 balanced）。"""
+    if policy is None:
+        policy = "balanced"
+    if isinstance(policy, UpdatePolicy):
+        return policy
+    if isinstance(policy, str):
+        key = policy.strip().lower()
+        if key not in _POLICY_PRESETS:
+            raise ValueError(
+                f"非法的 policy 预设: {policy!r}（允许值: {', '.join(sorted(_POLICY_PRESETS))}）"
+            )
+        return UpdatePolicy(**_POLICY_PRESETS[key])
+    if isinstance(policy, Mapping):
+        bad = [str(k) for k in policy if k not in _POLICY_FIELDS]
+        if bad:
+            raise ValueError(
+                f"非法的 policy 字段: {bad!r}（允许字段: {', '.join(_POLICY_FIELDS)}）"
+            )
+        merged: dict[str, str] = dict(_POLICY_PRESETS["balanced"])
+        merged.update(policy)
+        return UpdatePolicy(**merged)
+    raise ValueError(
+        f"非法的 policy 类型: {type(policy).__name__}（需要 'balanced' / 'strict' / 字典 / UpdatePolicy）"
+    )
 
 
 def _is_process_elevated() -> bool:
@@ -772,7 +833,7 @@ class AutoUpdater:
         source_timeout: float = 5.0,
         check_budget: float = 8.0,
         failure_backoff: int = 600,
-        allow_rollback: bool = False,
+        allow_rollback: bool | None = None,
         channel: str = "stable",
         max_manifest_size: int = _MAX_MANIFEST_BYTES,
         max_download_size: int = _DEFAULT_MAX_EXTRACT_BYTES,
@@ -780,8 +841,22 @@ class AutoUpdater:
         max_extract_entries: int = _DEFAULT_MAX_EXTRACT_ENTRIES,
         exe_verifier: Callable[[Path], None] | None = None,
         backup_keep_count: int = 3,
-        allow_elevated_install: bool = False,
+        allow_elevated_install: bool | None = None,
+        policy: UpdatePolicy | Mapping[str, str] | str | None = "balanced",
     ) -> None:
+        resolved_policy = resolve_policy(policy)
+        if allow_elevated_install is not None:
+            resolved_policy = replace(
+                resolved_policy,
+                elevated_install="allow" if bool(allow_elevated_install) else "block",
+            )
+        if allow_rollback is not None:
+            resolved_policy = replace(
+                resolved_policy,
+                rollback_guard="allow" if bool(allow_rollback) else "block",
+            )
+        self._policy = resolved_policy
+        self._policy_warnings: list[str] = []
         self.app_name = str(app_name)
         if not _APP_RE.match(self.app_name):
             raise ValueError(
@@ -814,7 +889,6 @@ class AutoUpdater:
         self.source_timeout = source_timeout
         self.check_budget = check_budget
         self.failure_backoff = max(0, int(failure_backoff))
-        self.allow_rollback = bool(allow_rollback)
         if isinstance(backup_keep_count, bool):
             raise ValueError("backup_keep_count 必须为 1..50 的整数")
         try:
@@ -824,7 +898,6 @@ class AutoUpdater:
         if keep < 1 or keep > 50:
             raise ValueError("backup_keep_count 必须为 1..50 的整数")
         self.backup_keep_count = keep
-        self.allow_elevated_install = bool(allow_elevated_install)
         self.max_manifest_size = max_manifest_size
         self.max_download_size = max(0, int(max_download_size or 0)) or _DEFAULT_MAX_EXTRACT_BYTES
         self.max_extract_size = max_extract_size
@@ -895,7 +968,44 @@ class AutoUpdater:
         self._instance_lock: _InstanceLock | None = None
         self.last_check_status: dict = {"status": "not_checked"}
 
-    # ------------------------------------------------------------------ 基础
+    # ------------------------------------------------------------------ 策略与基础
+    @property
+    def policy(self) -> UpdatePolicy:
+        return self._policy
+
+    @property
+    def allow_elevated_install(self) -> bool:
+        """兼容 v1.4.7 属性：block 视为 False，warn/allow 视为 True；赋值映射为 allow/block。"""
+        return self._policy.elevated_install != "block"
+
+    @allow_elevated_install.setter
+    def allow_elevated_install(self, value: bool) -> None:
+        self._policy = replace(self._policy, elevated_install="allow" if bool(value) else "block")
+
+    @property
+    def allow_rollback(self) -> bool:
+        """兼容 v1.4.7 属性：block 视为 False，warn/allow 视为 True；赋值映射为 allow/block。"""
+        return self._policy.rollback_guard != "block"
+
+    @allow_rollback.setter
+    def allow_rollback(self, value: bool) -> None:
+        self._policy = replace(self._policy, rollback_guard="allow" if bool(value) else "block")
+
+    def _warn_policy(self, rule: str, message: str) -> None:
+        line = f"[policy][warn] {rule}: {message}"
+        self._policy_warnings.append(line)
+        self._emit(line)
+
+    def _set_check_status(self, status: dict) -> None:
+        if self._policy_warnings:
+            status = dict(status)
+            status["policy_warnings"] = list(self._policy_warnings)
+        self.last_check_status = status
+
+    def get_policy_warnings(self) -> list[str]:
+        with self._lock:
+            return list(self._policy_warnings)
+
     def _emit(self, msg: str) -> None:
         """日志回调隔离：回调自身抛异常不影响更新流程。"""
         try:
@@ -1122,6 +1232,7 @@ class AutoUpdater:
             # 任何一次 check 都不应让“上一次成功但尚未重新确认”的旧 manifest 残留：
             # 非更新结果（节流/退避/全部失败/无新版本）统一清空，download() 必须基于本次确认的 manifest
             self._manifest = None
+            self._policy_warnings = []
             state = self._load_state()
             now = time.time()
             if not force:
@@ -1132,8 +1243,8 @@ class AutoUpdater:
                 delta = now - last
                 # 只有 0 <= delta < interval 才节流；时间回拨（delta < 0）时重新检查而不是长期跳过
                 if 0 <= delta < self.check_interval:
-                    self.last_check_status = {"status": "throttled", "at": now, "current": self.current_version,
-                                              "reason": f"距上次检查不足 {self.check_interval}s"}
+                    self._set_check_status({"status": "throttled", "at": now, "current": self.current_version,
+                                            "reason": f"距上次检查不足 {self.check_interval}s"})
                     return None
                 try:
                     failed_at = float(state.get("last_failure", 0) or 0)
@@ -1150,8 +1261,8 @@ class AutoUpdater:
                         )
                         state["backoff_logged"] = failed_at
                         self._save_state(state)
-                    self.last_check_status = {"status": "backoff", "at": now, "current": self.current_version,
-                                              "reason": "上次检查失败，处于退避窗口"}
+                    self._set_check_status({"status": "backoff", "at": now, "current": self.current_version,
+                                            "reason": "上次检查失败，处于退避窗口"})
                     return None
 
             pref = state.get("preferred_index")
@@ -1208,6 +1319,7 @@ class AutoUpdater:
             except (TypeError, ValueError):
                 seen_pub = None
             rejected_rollback = 0
+            guard_mode = self.policy.rollback_guard
             for idx in order:  # 按探测顺序（而非完成顺序）处理，结果确定
                 source = self.manifest_urls[idx]
                 if idx in probed:
@@ -1218,28 +1330,42 @@ class AutoUpdater:
                     self._emit(f"[update] 更新源不可用: {_redact(source)} ({err})")
                     continue
                 ver = parse_version(manifest["version"])
-                if not self.allow_rollback and installed_base is not None and ver < installed_base:
-                    rejected_rollback += 1
-                    self._emit(
-                        f"[update] 拒绝疑似回滚 manifest: {_redact(source)} version={manifest['version']} "
-                        f"< 已安装版本 installed_version={state.get('installed_version')}"
-                        "（人工应急可设 allow_rollback=True，或 reset_rollback_state()）"
-                    )
-                    continue
+                if installed_base is not None and ver < installed_base:
+                    if guard_mode == "block":
+                        rejected_rollback += 1
+                        self._emit(
+                            f"[update] 拒绝疑似回滚 manifest: {_redact(source)} version={manifest['version']} "
+                            f"< 已安装版本 installed_version={state.get('installed_version')}"
+                            "（人工应急可设 allow_rollback=True，或 reset_rollback_state()）"
+                        )
+                        continue
+                    if guard_mode == "warn":
+                        self._warn_policy(
+                            "rollback_guard",
+                            f"接受疑似回滚候选 manifest：version={manifest['version']}，"
+                            f"已安装水位={state.get('installed_version') or '-'}（按当前策略继续）",
+                        )
                 pub_raw = manifest.get("published_at")
-                if not self.allow_rollback and pub_raw and installed_pub:
+                if pub_raw and installed_pub and guard_mode != "allow":
                     try:
                         pub_ts = _parse_utc_timestamp(pub_raw, "published_at")
                     except UpdateError:
                         pub_ts = None
                     if pub_ts is not None and pub_ts < installed_pub:
-                        rejected_rollback += 1
-                        self._emit(
-                            f"[update] 拒绝 published_at 回退的 manifest: {_redact(source)} {pub_raw} "
-                            f"< 已安装 published_at={state.get('installed_published_at')}（allow_rollback=True 可放行）"
-                        )
-                        continue
-                if pub_raw and seen_pub and not self.allow_rollback:
+                        if guard_mode == "block":
+                            rejected_rollback += 1
+                            self._emit(
+                                f"[update] 拒绝 published_at 回退的 manifest: {_redact(source)} {pub_raw} "
+                                f"< 已安装 published_at={state.get('installed_published_at')}（allow_rollback=True 可放行）"
+                            )
+                            continue
+                        if guard_mode == "warn":
+                            self._warn_policy(
+                                "rollback_guard",
+                                f"接受 published_at 回退候选 manifest：{pub_raw} "
+                                f"< 已安装 published_at={state.get('installed_published_at')}（按当前策略继续）",
+                            )
+                if pub_raw and seen_pub and guard_mode != "allow":
                     try:
                         pub_ts = _parse_utc_timestamp(pub_raw, "published_at")
                         if pub_ts is not None and pub_ts < seen_pub:
@@ -1257,9 +1383,9 @@ class AutoUpdater:
 
             if best is None or best_idx is None:
                 if rejected_rollback:
-                    self.last_check_status = {"status": "rollback_blocked", "at": now,
-                                              "current": self.current_version,
-                                              "reason": "所有可用 manifest 均被抗回滚拒绝"}
+                    self._set_check_status({"status": "rollback_blocked", "at": now,
+                                            "current": self.current_version,
+                                            "reason": "所有可用 manifest 均被抗回滚拒绝"})
                     self._emit("[update] 所有可用 manifest 均被抗回滚拒绝，未更新（如需放行请显式 allow_rollback=True 或 reset_rollback_state）")
                     self._save_state(state)
                     return None
@@ -1267,8 +1393,8 @@ class AutoUpdater:
                 state["last_failure"] = now
                 state.pop("backoff_logged", None)
                 self._save_state(state)
-                self.last_check_status = {"status": "failed", "at": now, "current": self.current_version,
-                                          "reason": "所有更新源都不可用"}
+                self._set_check_status({"status": "failed", "at": now, "current": self.current_version,
+                                        "reason": "所有更新源都不可用"})
                 return None
 
             ver, manifest = best
@@ -1305,8 +1431,8 @@ class AutoUpdater:
             self._save_state(state)
 
             if not is_newer:
-                self.last_check_status = {"status": "up_to_date", "at": now, "current": self.current_version,
-                                          "latest": manifest["version"]}
+                self._set_check_status({"status": "up_to_date", "at": now, "current": self.current_version,
+                                        "latest": manifest["version"]})
                 return None
 
             # 防循环兜底：上次已成功替换到目标版本，但当前进程仍自报旧版本 -> 拒绝再次安装
@@ -1316,9 +1442,9 @@ class AutoUpdater:
                     "已停止自动更新。请重新安装应用，或编辑状态文件 "
                     f"{self.state_file} 中的 last_install / installed_version 字段后重试（注意确认实际安装目录与版本）"
                 )
-                self.last_check_status = {"status": "install_not_effective", "at": now,
-                                          "current": self.current_version, "latest": manifest["version"],
-                                          "reason": "上次安装成功但当前进程版本未变化"}
+                self._set_check_status({"status": "install_not_effective", "at": now,
+                                        "current": self.current_version, "latest": manifest["version"],
+                                        "reason": "上次安装成功但当前进程版本未变化"})
                 return None
 
             min_version = manifest.get("min_version")
@@ -1327,8 +1453,8 @@ class AutoUpdater:
             manifest["source"] = _redact(source)
             self._manifest = manifest
             self._manifest_base = source  # 相对 url 按提供该 manifest 的源解析
-            self.last_check_status = {"status": "update", "at": now, "current": self.current_version,
-                                      "latest": manifest["version"], "source": _redact(source)}
+            self._set_check_status({"status": "update", "at": now, "current": self.current_version,
+                                    "latest": manifest["version"], "source": _redact(source)})
             return manifest
 
     # ------------------------------------------------------------------ 下载
@@ -1351,23 +1477,37 @@ class AutoUpdater:
             pass
         if ver_tuple <= self._version_tuple:
             raise UpdateError(f"目标版本 {version} 不高于当前版本 {self.current_version}，拒绝下载")
-        if not self.allow_rollback and ver_tuple < baseline:
-            raise UpdateError(
-                f"目标版本 {version} 低于已安装/当前水位 {baseline}，拒绝疑似回滚下载（人工应急可设 allow_rollback=True）"
-            )
+        guard_mode = self.policy.rollback_guard
+        if ver_tuple < baseline:
+            if guard_mode == "block":
+                raise UpdateError(
+                    f"目标版本 {version} 低于已安装/当前水位 {baseline}，拒绝疑似回滚下载（人工应急可设 allow_rollback=True）"
+                )
+            if guard_mode == "warn":
+                self._warn_policy(
+                    "rollback_guard",
+                    f"目标版本 {version} 低于已安装水位 {installed_version or baseline}，"
+                    "按当前策略继续下载（复核阶段）",
+                )
         if m.get("expires") is not None:
             exp_ts = _parse_utc_timestamp(m["expires"], "expires")
             if exp_ts <= time.time():
                 raise UpdateError(f"manifest 已过期（expires={m['expires']}），拒绝下载")
         pub_raw = m.get("published_at")
-        if pub_raw and not self.allow_rollback:
+        if pub_raw and guard_mode != "allow":
             try:
                 installed_pub = float(state.get("installed_published_at") or 0) or None
             except (TypeError, ValueError):
                 installed_pub = None
             pub_ts = _parse_utc_timestamp(pub_raw, "published_at")
             if installed_pub and pub_ts < installed_pub:
-                raise UpdateError("manifest 的 published_at 早于已安装版本发布时间，拒绝疑似回滚下载")
+                if guard_mode == "block":
+                    raise UpdateError("manifest 的 published_at 早于已安装版本发布时间，拒绝疑似回滚下载")
+                self._warn_policy(
+                    "rollback_guard",
+                    f"manifest 的 published_at 早于已安装版本发布时间（{pub_raw} < "
+                    f"{state.get('installed_published_at')}），按当前策略继续下载（复核阶段）",
+                )
         sha = m.get("sha256")
         if not isinstance(sha, str) or not _SHA256_RE.match(sha.strip().lower()):
             raise UpdateError("manifest 缺少合法的 sha256，拒绝下载")
@@ -1692,12 +1832,20 @@ class AutoUpdater:
                     )
         if not getattr(sys, "frozen", False):
             raise UpdateError("install() 仅支持 PyInstaller 打包后的 frozen exe；开发态 python 运行禁止覆盖环境")
-        if _is_process_elevated() and not self.allow_elevated_install:
-            raise UpdateError(
-                "检测到当前进程以管理员权限运行，拒绝执行自更新（更新工作目录位于用户可写目录，"
-                "存在本地提权/脚本劫持风险）；请以普通用户运行，或仅在自行确保工作目录 ACL 仅当前用户可写时"
-                "显式传入 allow_elevated_install=True"
-            )
+        if _is_process_elevated():
+            elevated_mode = self.policy.elevated_install
+            if elevated_mode == "block":
+                raise UpdateError(
+                    "检测到当前进程以管理员权限运行，拒绝执行自更新（更新工作目录位于用户可写目录，"
+                    "存在本地提权/脚本劫持风险）；请以普通用户运行，或仅在自行确保工作目录 ACL 仅当前用户可写时"
+                    "显式传入 allow_elevated_install=True"
+                )
+            if elevated_mode == "warn":
+                self._warn_policy(
+                    "elevated_install",
+                    "当前进程以管理员权限运行，按当前策略继续自更新（存在本地提权/脚本劫持风险；"
+                    "policy=strict 可恢复拒绝）",
+                )
         staging_resolved = staging.resolve()
         staging_root = (self.work_dir / "staging").resolve()
         if staging_resolved != staging_root and staging_root not in staging_resolved.parents:
@@ -1716,9 +1864,18 @@ class AutoUpdater:
                 continue
             base_norm = os.path.normcase(str(Path(base).resolve()))
             if app_norm == base_norm or app_norm.startswith(base_norm + os.sep):
-                raise UpdateError(
-                    f"安装目录 {app_dir} 位于受保护目录 {base}，无法自更新；请安装到 %LOCALAPPDATA%\\Programs\\<App>"
-                )
+                protected_mode = self.policy.protected_install_dir
+                if protected_mode == "block":
+                    raise UpdateError(
+                        f"安装目录 {app_dir} 位于受保护目录 {base}，无法自更新；请安装到 %LOCALAPPDATA%\\Programs\\<App>"
+                    )
+                if protected_mode == "warn":
+                    self._warn_policy(
+                        "protected_install_dir",
+                        f"安装目录 {app_dir} 位于受保护目录 {base}，按当前策略继续，"
+                        "后续由可写性及磁盘检查决定",
+                    )
+                break
         # 可写性实测：提前失败，避免退出主程序后才发现
         try:
             fd, probe = tempfile.mkstemp(prefix=".update_write_test_", dir=str(app_dir))
@@ -1771,23 +1928,37 @@ class AutoUpdater:
                 exp_ts = _parse_utc_timestamp(manifest["expires"], "expires")
                 if exp_ts <= time.time():
                     raise UpdateError(f"manifest 已过期（expires={manifest['expires']}），拒绝安装")
-            if not self.allow_rollback:
+            guard_mode = self.policy.rollback_guard
+            if guard_mode != "allow":
                 installed_version = state.get("installed_version")
                 if installed_version:
                     try:
-                        if ver_tuple < parse_version(str(installed_version)):
+                        below_watermark = ver_tuple < parse_version(str(installed_version))
+                    except Exception:
+                        below_watermark = False
+                    if below_watermark:
+                        if guard_mode == "block":
                             raise UpdateError(
                                 f"目标版本 {version} 低于已安装水位 {installed_version}，拒绝疑似回滚安装"
                             )
-                    except UpdateError:
-                        raise
-                    except Exception:
-                        pass
+                        if guard_mode == "warn":
+                            self._warn_policy(
+                                "rollback_guard",
+                                f"目标版本 {version} 低于已安装水位 {installed_version}，"
+                                "按当前策略继续安装（复核阶段）",
+                            )
                 installed_pub = float(state.get("installed_published_at") or 0) or None
                 if manifest.get("published_at") and installed_pub:
                     pub_ts = _parse_utc_timestamp(manifest["published_at"], "published_at")
                     if pub_ts < installed_pub:
-                        raise UpdateError("manifest 的 published_at 早于已安装版本发布时间，拒绝疑似回滚安装")
+                        if guard_mode == "block":
+                            raise UpdateError("manifest 的 published_at 早于已安装版本发布时间，拒绝疑似回滚安装")
+                        if guard_mode == "warn":
+                            self._warn_policy(
+                                "rollback_guard",
+                                f"manifest 的 published_at 早于已安装版本发布时间（{manifest.get('published_at')} < "
+                                f"{state.get('installed_published_at')}），按当前策略继续安装（复核阶段）",
+                            )
             self.work_dir.mkdir(parents=True, exist_ok=True)
             stamp = f"{int(time.time())}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
             bat = self.work_dir / f"apply_update_{stamp}.bat"
@@ -2013,7 +2184,11 @@ class AutoUpdater:
 
     def get_last_check_status(self) -> dict:
         """返回最近一次 check() 的结构化状态：update/up_to_date/failed/rollback_blocked/backoff/throttled/install_not_effective。"""
-        return dict(self.last_check_status)
+        with self._lock:
+            status = dict(self.last_check_status)
+            if self._policy_warnings:
+                status["policy_warnings"] = list(self._policy_warnings)
+            return status
 
     def cleanup(self) -> None:
         """清理上一轮更新残留（建议每次启动时调用一次，整体容错不抛异常）。
